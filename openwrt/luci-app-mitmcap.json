@@ -1,0 +1,13 @@
+{
+	"admin/services/mitmcap": {
+		"title": "MITM 抓包",
+		"order": 60,
+		"action": {
+			"type": "view",
+			"path": "mitmcap/capture"
+		},
+		"depends": {
+			"acl": [ "luci-app-mitmcap" ]
+		}
+	}
+}

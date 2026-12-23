@@ -1,0 +1,8 @@
+# local runtime / agent state
+.remember/
+.DS_Store
+
+# build artifacts (compile locally with scripts/build_ipk.py)
+build/
+__pycache__/
+*.pyc

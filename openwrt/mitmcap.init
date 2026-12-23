@@ -1,0 +1,61 @@
+#!/bin/sh /etc/rc.common
+
+START=95
+STOP=10
+USE_PROCD=1
+
+start_service() {
+	config_load mitmcap
+	config_get_bool enabled config enabled 0
+	[ "$enabled" = "1" ] || return 0
+
+	config_get mode config mode boringfail
+	config_get proxy_port config proxy_port 18080
+	config_get https_port config https_port 18083
+	config_get explicit_port config explicit_port 18082
+	config_get api_port config api_port 18081
+	config_get_bool block_quic config block_quic 0
+	config_get_bool transparent config transparent 0
+	config_get lan_iface config lan_iface br-lan
+	config_get client_filter config client_filter ''
+	config_get include_domains config include_domains ''
+	config_get bypass_domains config bypass_domains ''
+	config_get bypass_cidrs config bypass_cidrs ''
+	config_get max_flows config max_flows 500
+
+	if [ "$transparent" = "1" ] && [ -z "$client_filter" ]; then
+		logger -t mitmcap "transparent=1 requires client_filter; refusing to start"
+		return 0
+	fi
+
+	procd_open_instance
+	procd_set_param command /usr/bin/mitmcap \
+		--api-listen "0.0.0.0:$api_port" \
+		--http-listen "0.0.0.0:$proxy_port" \
+		--https-listen "0.0.0.0:$https_port" \
+		--explicit-listen "0.0.0.0:$explicit_port" \
+		--mode "$mode" \
+		--ca-dir /etc/mitmcap \
+		--transparent="$transparent" \
+		--block-quic="$block_quic" \
+		--lan-iface "$lan_iface" \
+		--client-filter "$client_filter" \
+		--include-domains "$include_domains" \
+		--bypass-domains "$bypass_domains" \
+		--bypass-cidrs "$bypass_cidrs" \
+		--max-flows "$max_flows"
+	procd_set_param respawn
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param file /etc/config/mitmcap
+	procd_close_instance
+}
+
+stop_service() {
+	nft delete table inet mitmcap 2>/dev/null
+}
+
+reload_service() {
+	stop
+	start
+}

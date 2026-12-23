@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MITM 抓包</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="app" class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">M</div>
+      <div>
+        <div class="brand-title">MITM 抓包</div>
+        <div class="brand-sub">HTTP / HTTPS 透明代理</div>
+      </div>
+    </div>
+    <nav class="tabs" aria-label="页面">
+      <button class="tab active" data-tab="capture">抓包</button>
+      <button class="tab" data-tab="settings">设置</button>
+    </nav>
+    <div class="top-actions">
+      <button id="btnPause" class="btn btn-primary">停止抓包</button>
+      <button id="btnClear" class="btn">清空</button>
+      <button id="btnNew" class="btn">新窗口打开</button>
+    </div>
+  </header>
+
+  <section class="status-strip">
+    <div class="status-main">
+      <span id="statusDot" class="dot"></span>
+      <span id="statusText" class="status-text">连接中…</span>
+    </div>
+    <div id="statusMeta" class="status-meta"></div>
+  </section>
+  <div id="safetyBanner" class="safety-banner hidden"></div>
+
+  <main class="main">
+    <section id="captureView" class="view active">
+      <div class="workspace">
+        <div class="flow-pane">
+          <div class="table-head">
+            <div class="col-path">Path</div>
+            <div class="col-method">Method</div>
+            <div class="col-status">Status</div>
+            <div class="col-size">Size</div>
+            <div class="col-time">Time</div>
+          </div>
+          <div id="flowList" class="flow-list"></div>
+          <div id="emptyList" class="empty-list">还没有抓到的请求。把设备流量导向路由器后刷新页面。</div>
+        </div>
+        <div class="detail-pane">
+          <div id="detailEmpty" class="detail-empty">
+            <div class="detail-empty-icon">⇄</div>
+            <div>选择左侧一条记录查看 Request / Response / Connection / Timing</div>
+          </div>
+          <div id="detailContent" class="detail-content hidden">
+            <div id="detailHeader" class="detail-header"></div>
+            <div id="detailTabs" class="detail-tabs">
+              <button class="detail-tab" data-dtab="request">Request</button>
+              <button class="detail-tab active" data-dtab="response">Response</button>
+              <button class="detail-tab" data-dtab="connection">Connection</button>
+              <button class="detail-tab" data-dtab="timing">Timing</button>
+            </div>
+            <div id="detailBody" class="detail-body"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="settingsView" class="view">
+      <div class="settings-wrap">
+        <div class="settings-head">
+          <h2>抓包设置</h2>
+          <p>修改后立即生效；已有 TLS 连接会继续使用握手时的证书。</p>
+        </div>
+        <div class="settings-grid">
+          <div class="card">
+            <div class="card-title">拦截范围（防误伤）</div>
+            <label class="check" style="margin-bottom:10px">
+              <input id="cfgTransparent" type="checkbox">
+              <span><b>启用透明代理</b>（nftables 重定向；关闭时仅显式代理 / Web UI 可用）</span>
+            </label>
+            <label class="field">
+              <span>客户端白名单 client_filter（IP/CIDR，逗号分隔，透明模式必填）</span>
+              <input id="cfgClientFilter" class="text-input" type="text" placeholder="192.0.2.100/32">
+            </label>
+            <label class="field">
+              <span>仅 MITM 这些域名 include_domains（留空=全部）</span>
+              <input id="cfgIncludeDomains" class="text-input" type="text" placeholder="apple.com, example.com">
+            </label>
+            <label class="field">
+              <span>永远隧道转发 bypass_domains（优先级高于 include）</span>
+              <input id="cfgBypassDomains" class="text-input" type="text" placeholder="api.example.com">
+            </label>
+            <label class="field">
+              <span>按目标 IP/CIDR 绕过 bypass_cidrs（nftables 层）</span>
+              <input id="cfgBypassCidrs" class="text-input" type="text" placeholder="203.0.113.0/24">
+            </label>
+            <div class="hint">
+              透明模式只重定向白名单客户端的 TCP 80/443；未命中 include_domains 或命中 bypass_domains 的连接会在 SNI 阶段直接隧道转发，不解密、不替换证书。
+              <b>不要把日常使用的手机/电脑整台加入白名单</b>，除非已设置 include_domains；boringfail 会让普通客户端证书校验失败。
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-title">拦截模式</div>
+            <label class="field">
+              <span>证书策略</span>
+              <select id="cfgMode">
+                <option value="boringfail">boringfail — 畸形叶子 + 真实链（CVE-2026-114015）</option>
+                <option value="ca">ca — 本地 CA 签发（需客户端信任 CA）</option>
+                <option value="tunnel">tunnel — 仅隧道，不解密</option>
+              </select>
+            </label>
+            <div class="hint">
+              <b>boringfail</b>：对每个 HTTPS 主机发送「DER 有效期字段损坏的自签叶子 + 目标站真实证书链」。
+              存在 CVE-2026-114015 的 Apple 客户端会跳过损坏叶子、验证真实链并接受连接；普通客户端会拒绝证书（这是预期行为）。
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-title">QUIC / HTTP/3</div>
+            <label class="check">
+              <input id="cfgBlockQuic" type="checkbox">
+              <span>拒绝 LAN 的 UDP/443，强制客户端回落到 TCP HTTPS</span>
+            </label>
+            <div class="hint">
+              当前实现只解密 TCP 上的 TLS。阻断 UDP/443 后，浏览器和 App 会通过 Alt-Svc 回落到 TCP，从而被本代理捕获；如果需要直接解析 QUIC，需要另外的 QUIC/HTTP/3 终结器。
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-title">本地 CA</div>
+            <p class="card-text">仅在 <code>ca</code> 模式下需要客户端信任。下载后导入测试设备的受信任根证书。</p>
+            <a class="btn" href="/api/ca.crt" download="mitmcap-ca.crt">下载 mitmcap-ca.crt</a>
+          </div>
+          <div class="card">
+            <div class="card-title">当前状态</div>
+            <div id="cfgStatus" class="kv"></div>
+          </div>
+        </div>
+        <div class="settings-actions">
+          <button id="btnSaveCfg" class="btn btn-primary">保存设置</button>
+        </div>
+        <div class="card note-card">
+          <div class="card-title">原理摘要</div>
+          <p class="card-text">
+            PR mitmproxy#8731 实现的是 <b>CVE-2026-114015</b>。
+            Apple 的 <code>SecCertificateCreateWithBytes</code> 会拒绝有效期损坏的叶子证书，但 BoringSSL 的最小 SPKI 解析器接受它；
+            旧版 <code>_boringssl_helper_copy_certificates_from_CRYPTO_BUFFERs</code> 跳过失败的第一张证书，让 <code>SecTrust</code> 把第二张真实证书当作叶子验证，
+            于是代理无需让客户端信任自己的 CA 即可完成中间人握手。本包用 Go 独立实现了相同的证书链构造。
+          </p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span id="footerLeft">—</span>
+    <span id="footerMid">—</span>
+    <span id="footerRight">—</span>
+  </footer>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

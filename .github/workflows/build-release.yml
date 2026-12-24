@@ -36,6 +36,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: '1.22'
+          cache: false # pure standard library, no go.sum
 
       - name: Determine release tag and package version
         id: ver

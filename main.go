@@ -6,11 +6,12 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 )
 
-const version = "1.0.0"
+const version = "1.1.0"
 
 type Config struct {
 	APIListen       string
@@ -28,6 +29,10 @@ type Config struct {
 	BypassCIDRs     string
 	MaxFlows        int
 	MaxBody         int
+	MaxMITMConns    int
+	RecordMode      string
+	IncludeRules    string
+	ExcludeRules    string
 	UpstreamTimeout time.Duration
 }
 
@@ -40,7 +45,7 @@ func main() {
 	flag.StringVar(&cfg.Mode, "mode", "boringfail", "interception mode: boringfail, ca, tunnel")
 	flag.StringVar(&cfg.CADir, "ca-dir", "/etc/mitmcap", "directory for CA and runtime data")
 	flag.BoolVar(&cfg.Transparent, "transparent", false, "install nftables transparent redirect rules")
-	flag.BoolVar(&cfg.BlockQUIC, "block-quic", true, "reject LAN UDP/443 to force HTTP/3 fallback to TCP")
+	flag.BoolVar(&cfg.BlockQUIC, "block-quic", false, "reject LAN UDP/443 to force HTTP/3 fallback to TCP")
 	flag.StringVar(&cfg.LANIface, "lan-iface", "br-lan", "LAN interface for transparent redirect")
 	flag.StringVar(&cfg.ClientFilter, "client-filter", "", "comma-separated client IP/CIDR allowlist for transparent redirect (required when transparent=true)")
 	flag.StringVar(&cfg.IncludeDomains, "include-domains", "", "comma-separated domains to MITM; empty means all non-bypassed hosts")
@@ -48,6 +53,10 @@ func main() {
 	flag.StringVar(&cfg.BypassCIDRs, "bypass-cidrs", "", "comma-separated destination IP/CIDR to bypass in nftables")
 	flag.IntVar(&cfg.MaxFlows, "max-flows", 500, "maximum flows kept in memory")
 	flag.IntVar(&cfg.MaxBody, "max-body", 512*1024, "maximum captured body bytes per direction")
+	flag.IntVar(&cfg.MaxMITMConns, "max-mitm-conns", 128, "maximum concurrent TLS-terminating MITM connections (excess connections fall back to tunnel)")
+	flag.StringVar(&cfg.RecordMode, "record-mode", recordModeSmart, "in-memory flow recording filter: smart, rules, all (traffic forwarding is unaffected)")
+	flag.StringVar(&cfg.IncludeRules, "include-rules", "", "newline/semicolon separated flow include rules (method + host/path glob)")
+	flag.StringVar(&cfg.ExcludeRules, "exclude-rules", "", "newline/semicolon separated flow exclude rules (highest priority)")
 	flag.DurationVar(&cfg.UpstreamTimeout, "upstream-timeout", 10*time.Second, "upstream TLS/connect timeout")
 	showVersion := flag.Bool("version", false, "print version")
 	flag.Parse()
@@ -59,6 +68,14 @@ func main() {
 	if cfg.Mode != "boringfail" && cfg.Mode != "ca" && cfg.Mode != "tunnel" {
 		log.Fatalf("invalid --mode %q (want boringfail, ca or tunnel)", cfg.Mode)
 	}
+	normMode, err := normalizeRecordConfig(cfg.RecordMode)
+	cfg.RecordMode = normMode
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	if cfg.MaxMITMConns < 4 {
+		cfg.MaxMITMConns = 4
+	}
 
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	store := NewFlowStore(cfg.MaxFlows)
@@ -67,11 +84,16 @@ func main() {
 		log.Fatalf("cert manager: %v", err)
 	}
 	p := NewProxy(cfg, store, certs)
+	if cfg.Transparent {
+		// Clean up any stale table from a previous crashed run before listeners bind.
+		p.removeNft()
+	}
 	if err := p.Start(); err != nil {
+		p.Stop()
 		log.Fatalf("start: %v", err)
 	}
-	log.Printf("mitmcap %s started: mode=%s api=%s http=%s https=%s explicit=%s transparent=%v block-quic=%v",
-		version, cfg.Mode, cfg.APIListen, cfg.HTTPListen, cfg.HTTPSListen, cfg.ExplicitListen, cfg.Transparent, cfg.BlockQUIC)
+	log.Printf("mitmcap %s started: mode=%s record-mode=%s api=%s http=%s https=%s explicit=%s transparent=%v block-quic=%v max-mitm-conns=%d",
+		version, cfg.Mode, strings.TrimSpace(cfg.RecordMode), cfg.APIListen, cfg.HTTPListen, cfg.HTTPSListen, cfg.ExplicitListen, cfg.Transparent, cfg.BlockQUIC, cfg.MaxMITMConns)
 
 	sig := make(chan os.Signal, 2)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)

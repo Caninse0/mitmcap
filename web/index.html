@@ -98,6 +98,22 @@
               <span>按目标 IP/CIDR 绕过 bypass_cidrs（nftables 层）</span>
               <input id="cfgBypassCidrs" class="text-input" type="text" placeholder="203.0.113.0/24">
             </label>
+            <label class="field">
+              <span>记录过滤模式 record_mode（只过滤内存记录，不影响流量转发）</span>
+              <select id="cfgRecordMode">
+                <option value="smart">smart — 智能过滤静态资源/预取/OPTIONS/HEAD（推荐长期静默）</option>
+                <option value="all">all — 记录全部请求</option>
+                <option value="rules">rules — 只记录命中包含规则的请求</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>包含规则 include_rules（分号或换行分隔；可带方法，如 POST api.example.com/v1/*）</span>
+              <textarea id="cfgIncludeRules" class="text-input" rows="2" placeholder="example.com"></textarea>
+            </label>
+            <label class="field">
+              <span>排除规则 exclude_rules（优先级最高）</span>
+              <textarea id="cfgExcludeRules" class="text-input" rows="2" placeholder="GET *.css; GET *.png"></textarea>
+            </label>
             <div class="hint">
               透明模式只重定向白名单客户端的 TCP 80/443；未命中 include_domains 或命中 bypass_domains 的连接会在 SNI 阶段直接隧道转发，不解密、不替换证书。
               <b>不要把日常使用的手机/电脑整台加入白名单</b>，除非已设置 include_domains；boringfail 会让普通客户端证书校验失败。

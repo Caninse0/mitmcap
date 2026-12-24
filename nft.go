@@ -192,15 +192,22 @@ func (p *Proxy) applyNft() error {
 	}
 	b.WriteString("}\n")
 
-	// Delete any stale table first; absence is not an error.
-	_ = exec.Command("nft", "delete", "table", "inet", "mitmcap").Run()
+	// Delete any stale table first (ignore only "not found" errors), then apply atomically.
+	if out, err := exec.Command("nft", "delete", "table", "inet", "mitmcap").CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if !strings.Contains(msg, "No such file") {
+			return fmt.Errorf("nft delete stale table: %v: %s", err, msg)
+		}
+	}
 	cmd := exec.Command("nft", "-f", "-")
 	cmd.Stdin = strings.NewReader(b.String())
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		p.setNftInstalled(false)
 		return fmt.Errorf("nft -f failed: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-	log.Printf("nftables rules applied (lan4=%v lan6=%v clients4=%v clients6=%v block_quic=%v)", lan4, lan6, clients4, clients6, p.getBlockQuic())
+	p.setNftInstalled(true)
+	log.Printf("nftables rules applied (clients4=%v clients6=%v block_quic=%v)", clients4, clients6, p.getBlockQuic())
 	return nil
 }
 
@@ -208,9 +215,10 @@ func (p *Proxy) removeNft() {
 	if out, err := exec.Command("nft", "delete", "table", "inet", "mitmcap").CombinedOutput(); err != nil {
 		msg := strings.TrimSpace(string(out))
 		if !strings.Contains(msg, "No such file") {
-			log.Printf("nft cleanup: %v: %s", err, msg)
+			logRate("nft-cleanup", "nft cleanup: %v: %s", err, msg)
 		}
 	}
+	p.setNftInstalled(false)
 }
 
 func (p *Proxy) reapplyNft() error {

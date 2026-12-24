@@ -10,7 +10,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"log"
 	"math/big"
 	"net"
 	"os"
@@ -35,10 +34,23 @@ type CertManager struct {
 	attackerKey *ecdsa.PrivateKey
 
 	mu         sync.Mutex
-	certCache  map[string]*tls.Certificate
+	certCache  map[string]certCacheEntry
 	chainCache map[string]chainEntry
-	leafCache  map[string]*malformedLeaf
+	leafCache  map[string]leafCacheEntry
+	stopped    chan struct{}
+	stopOnce   sync.Once
 }
+
+type certCacheEntry struct {
+	cert    *tls.Certificate
+	expires time.Time
+}
+
+type leafCacheEntry struct {
+	leaf *malformedLeaf
+}
+
+const certCacheMaxEntries = 1024
 
 type malformedLeaf struct {
 	der   []byte
@@ -57,16 +69,66 @@ func NewCertManager(cfg *Config) (*CertManager, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &CertManager{
+	cm := &CertManager{
 		cfg:         cfg,
 		caCert:      caCert,
 		caKey:       caKey,
 		caPEM:       caPEM,
 		attackerKey: attackerKey,
-		certCache:   make(map[string]*tls.Certificate),
+		certCache:   make(map[string]certCacheEntry),
 		chainCache:  make(map[string]chainEntry),
-		leafCache:   make(map[string]*malformedLeaf),
-	}, nil
+		leafCache:   make(map[string]leafCacheEntry),
+		stopped:     make(chan struct{}),
+	}
+	cm.startJanitor()
+	return cm, nil
+}
+
+func (cm *CertManager) startJanitor() {
+	go func() {
+		t := time.NewTicker(time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-cm.stopped:
+				return
+			case now := <-t.C:
+				cm.mu.Lock()
+				for k, e := range cm.certCache {
+					if now.After(e.expires) {
+						delete(cm.certCache, k)
+					}
+				}
+				for k, e := range cm.chainCache {
+					if now.After(e.expires) {
+						delete(cm.chainCache, k)
+					}
+				}
+				cm.mu.Unlock()
+			}
+		}
+	}()
+}
+
+func (cm *CertManager) Close() {
+	cm.stopOnce.Do(func() { close(cm.stopped) })
+}
+
+// evictCertCacheIfFullLocked clears expired entries; if still at the hard cap,
+// resets the map to bound memory under random-SNI scans.
+func (cm *CertManager) evictCertCacheIfFullLocked() {
+	if len(cm.certCache) < certCacheMaxEntries {
+		return
+	}
+	now := time.Now()
+	for k, e := range cm.certCache {
+		if now.After(e.expires) {
+			delete(cm.certCache, k)
+		}
+	}
+	if len(cm.certCache) >= certCacheMaxEntries {
+		cm.certCache = make(map[string]certCacheEntry, 64)
+	}
 }
 
 func loadOrCreateCA(dir string) (*x509.Certificate, *ecdsa.PrivateKey, []byte, error) {
@@ -160,7 +222,9 @@ func (cm *CertManager) CAPEM() []byte {
 }
 
 // GetCertificate returns a certificate chain for the client handshake.
-func (cm *CertManager) GetCertificate(host, port, mode string) (*tls.Certificate, error) {
+// dialAddr (optional, e.g. SO_ORIGINAL_DST) is used to fetch the genuine chain
+// from the exact edge IP the client intended to reach, without extra DNS lookups.
+func (cm *CertManager) GetCertificate(host, port, mode, dialTarget string) (*tls.Certificate, error) {
 	host = normalizeHost(host)
 	if host == "" {
 		return nil, errors.New("empty host")
@@ -168,19 +232,24 @@ func (cm *CertManager) GetCertificate(host, port, mode string) (*tls.Certificate
 	if port == "" {
 		port = "443"
 	}
-	key := mode + "|" + host + "|" + port
+	if dialTarget != "" {
+		if _, _, err := net.SplitHostPort(dialTarget); err != nil {
+			dialTarget = ""
+		}
+	}
+	key := mode + "|" + host + "|" + port + "|" + dialTarget
 	cm.mu.Lock()
-	if c, ok := cm.certCache[key]; ok {
+	if e, ok := cm.certCache[key]; ok && time.Now().Before(e.expires) {
 		cm.mu.Unlock()
-		return c, nil
+		return e.cert, nil
 	}
 	cm.mu.Unlock()
 
 	switch mode {
 	case "boringfail":
-		chain, err := cm.getChain(host, port)
+		chain, err := cm.getChain(host, port, dialTarget)
 		if err != nil {
-			log.Printf("boringfail: cannot fetch genuine chain for %s:%s: %v; falling back to CA", host, port, err)
+			logRate("chain-fetch|"+host+"|"+port, "boringfail: cannot fetch genuine chain for %s:%s: %v; falling back to CA", host, port, err)
 			return cm.buildCALeaf(host, key)
 		}
 		ml, err := cm.malformedLeafFor(host)
@@ -196,7 +265,8 @@ func (cm *CertManager) GetCertificate(host, port, mode string) (*tls.Certificate
 			Leaf:        ml.valid,
 		}
 		cm.mu.Lock()
-		cm.certCache[key] = c
+		cm.evictCertCacheIfFullLocked()
+		cm.certCache[key] = certCacheEntry{cert: c, expires: chain.expires}
 		cm.mu.Unlock()
 		return c, nil
 	case "ca":
@@ -208,9 +278,9 @@ func (cm *CertManager) GetCertificate(host, port, mode string) (*tls.Certificate
 
 func (cm *CertManager) buildCALeaf(host, cacheKey string) (*tls.Certificate, error) {
 	cm.mu.Lock()
-	if c, ok := cm.certCache[cacheKey]; ok {
+	if e, ok := cm.certCache[cacheKey]; ok && time.Now().Before(e.expires) {
 		cm.mu.Unlock()
-		return c, nil
+		return e.cert, nil
 	}
 	cm.mu.Unlock()
 
@@ -255,7 +325,8 @@ func (cm *CertManager) buildCALeaf(host, cacheKey string) (*tls.Certificate, err
 		Leaf:        leaf,
 	}
 	cm.mu.Lock()
-	cm.certCache[cacheKey] = c
+	cm.evictCertCacheIfFullLocked()
+	cm.certCache[cacheKey] = certCacheEntry{cert: c, expires: time.Now().Add(10 * time.Minute)}
 	cm.mu.Unlock()
 	return c, nil
 }
@@ -265,7 +336,7 @@ func (cm *CertManager) malformedLeafFor(host string) (*malformedLeaf, error) {
 	cm.mu.Lock()
 	if ml, ok := cm.leafCache[host]; ok {
 		cm.mu.Unlock()
-		return ml, nil
+		return ml.leaf, nil
 	}
 	cm.mu.Unlock()
 
@@ -306,13 +377,16 @@ func (cm *CertManager) malformedLeafFor(host string) (*malformedLeaf, error) {
 	}
 	ml := &malformedLeaf{der: bad, valid: valid}
 	cm.mu.Lock()
-	cm.leafCache[host] = ml
+	if len(cm.leafCache) >= certCacheMaxEntries {
+		cm.leafCache = make(map[string]leafCacheEntry, 64)
+	}
+	cm.leafCache[host] = leafCacheEntry{leaf: ml}
 	cm.mu.Unlock()
 	return ml, nil
 }
 
-func (cm *CertManager) getChain(host, port string) (chainEntry, error) {
-	key := host + "|" + port
+func (cm *CertManager) getChain(host, port, dialTarget string) (chainEntry, error) {
+	key := host + "|" + port + "|" + dialTarget
 	cm.mu.Lock()
 	if e, ok := cm.chainCache[key]; ok && time.Now().Before(e.expires) {
 		cm.mu.Unlock()
@@ -320,8 +394,12 @@ func (cm *CertManager) getChain(host, port string) (chainEntry, error) {
 	}
 	cm.mu.Unlock()
 
+	addr := net.JoinHostPort(host, port)
+	if dialTarget != "" {
+		addr = dialTarget
+	}
 	dialer := &net.Dialer{Timeout: cm.cfg.UpstreamTimeout}
-	conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(host, port), &tls.Config{
+	conn, err := tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{
 		InsecureSkipVerify: true,
 		ServerName:         host,
 		MinVersion:         tls.VersionTLS12,
@@ -346,6 +424,9 @@ func (cm *CertManager) getChain(host, port string) (chainEntry, error) {
 		entry.der = append(entry.der, raw)
 	}
 	cm.mu.Lock()
+	if len(cm.chainCache) >= certCacheMaxEntries {
+		cm.chainCache = make(map[string]chainEntry, 64)
+	}
 	cm.chainCache[key] = entry
 	cm.mu.Unlock()
 	return entry, nil
@@ -358,7 +439,7 @@ func (cm *CertManager) ChainInfo(host, port string) (subject, issuer string, n i
 	}
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
-	if e, ok := cm.chainCache[host+"|"+port]; ok && time.Now().Before(e.expires) {
+	if e, ok := cm.chainCache[host+"|"+port+"|"]; ok && time.Now().Before(e.expires) {
 		return e.subject, e.issuer, len(e.der)
 	}
 	return "", "", 0

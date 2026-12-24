@@ -86,7 +86,7 @@ PR 在 mitmproxy 中新增 `--boringfail` 选项；本包用 Go 独立实现了�
 
 ## 参数与 UI 位置
 
-UI 的“设置”页目前支持 `mode`、`transparent`、`block_quic`、`client_filter`、`include_domains`、`bypass_domains`、`bypass_cidrs`；端口、接口、`enabled` 等仍通过 UCI / 启动项 / 命令行配置。
+UI 的“设置”页目前支持 `mode`、`transparent`、`block_quic`、`client_filter`、`include_domains`、`bypass_domains`、`bypass_cidrs`、`record_mode`、`include_rules`、`exclude_rules`；端口、接口、`max_mitm_conns`、`enabled` 等仍通过 UCI / 启动项 / 命令行配置。
 
 | 参数（UCI） | 默认值 | UI 位置 | 说明 |
 |---|---|---|---|
@@ -104,6 +104,10 @@ UI 的“设置”页目前支持 `mode`、`transparent`、`block_quic`、`clien
 | `api_port` | `18081` | 不在面板内（UCI） | JSON API + Web UI 端口 |
 | `lan_iface` | `br-lan` | 不在面板内（UCI） | 透明重定向使用的 LAN 接口 |
 | `max_flows` | `500` | 不在面板内（UCI） | 内存中保留的最大 flow 数 |
+| `record_mode` | `smart` | 设置 → 拦截范围 → 记录过滤模式 | 只过滤**内存记录**，流量转发完全不受影响：`smart`（过滤常见静态后缀、预取、`OPTIONS`/`HEAD`，推荐长期静默）、`rules`（只记录命中 `include_rules` 的请求）、`all`（全部记录） |
+| `include_rules` | 空 | 设置 → 拦截范围 → 包含规则 | 分号或换行分隔，可带 HTTP 方法前缀（如 `POST api.example.com/v1/*`、`example.com/app.js`）；`smart` 下命中强制记录，`rules` 下为唯一记录条件 |
+| `exclude_rules` | 空 | 设置 → 拦截范围 → 排除规则 | 分号或换行分隔，优先级高于 `include_rules` 和 `record_mode` |
+| `max_mitm_conns` | `128` | 不在面板内（UCI） | 同时终结 TLS 的 MITM 连接数上限（`max-mitm-conns`）。超出额度的透明 HTTPS 连接**直接原样隧道透传**，绝不因限流断网 |
 
 ### 配置文件
 
@@ -125,6 +129,10 @@ config mitmcap 'config'
 	option include_domains ''       # 仅 MITM 这些域名；空=除 bypass 外全部
 	option bypass_domains ''        # 永远隧道转发
 	option bypass_cidrs ''          # nftables 层按目标 IP/CIDR 绕过
+	option record_mode 'smart'      # 内存记录过滤：smart | rules | all
+	option include_rules ''         # 分号/换行分隔
+	option exclude_rules ''         # 分号/换行分隔，优先级最高
+	option max_mitm_conns '128'     # 并发 MITM 连接上限，超出自动隧道透传
 ```
 
 ## 安全默认值与防误伤
@@ -219,7 +227,19 @@ uci commit mitmcap
 - 只匹配 `iifname br-lan`、`client_filter` 白名单客户端，排除私网/本机地址和 `bypass_cidrs`；
 - TCP 80 → 18080，TCP 443 → 18083；
 - 可选 quic 链（优先级 `-240`）拒绝 UDP/443；
-- `/etc/init.d/mitmcap stop` 和进程退出都会删除 `inet mitmcap` 表。
+- `/etc/init.d/mitmcap stop` 和进程退出都会删除 `inet mitmcap` 表；
+- 二进制启动时会先清理残留的 `inet mitmcap` 表，并且**只有在 4 个监听器（API/HTTP/HTTPS/显式）全部绑定成功后**才安装 nft 表；监听端口被占用或启动失败时自动清理退出，不会留下半装好的重定向；
+- `init` 启动前会预检二进制能否运行和 `nft` 是否存在；`procd` 配置了 `respawn 3600 5 5` 防止故障进程无限重启；
+- `.ipk` 内声明了 `./conffiles`（`/etc/config/mitmcap`），执行 `opkg install --force-reinstall` 或版本升级不会覆盖现有 UCI 配置。
+
+## 长期静默监听设计
+
+- **纯内存、零抓包落盘**：flow 只存内存环形队列（默认 500 条），不写 `requests.jsonl` / pcap，不磨损路由器闪存，也不在内网设备上残留解密后的 Cookie/Token 文件；
+- **记录过滤不占队列**：`record_mode=smart` 自动滤掉 JS/CSS/图片/字体等静态资源与噪声请求，避免几百个静态请求瞬间把环形缓冲里的 API 请求挤掉；状态条和“设置 → 当前状态”显示被过滤计数；
+- **过载与协议异常 fail-open**：带 ECH（Encrypted ClientHello）扩展的连接直接按原始 TCP 隧道透传（避免外层 SNI 与真实域名不一致造成误伤）；支持跨多个 TLS record 拼接 ClientHello；超出 `max_mitm_conns` 的连接直接隧道转发；非 TLS 443 流量自动透传；
+- **按原目的 IP 取链**：透明 HTTPS 抓真实证书链时优先用 `SO_ORIGINAL_DST` 的目标 IP 连接（SNI 仍用域名），避免 CDN 场景下到不同边缘节点拿到不一致的链，也不额外触发本机 DNS 查询；
+- **缓存与日志有硬顶**：证书/真实链缓存上限 1024 条并每分钟清扫过期项；上游 HTTP Transport 按 `http`/`https` 共享复用连接池；TLS 握手失败、上游拨号失败等重复日志按类型每分钟最多打印 1 条，`http.Server` 错误日志同样限流，不会把路由器 `logread` 刷爆；
+- **可观测健康状态**：`GET /api/status` 额外返回 `nft_present`、`mitm_active_conns` / `max_mitm_conns`、`tls_term_total`、`tunnel_conns`、`ech_bypass`、`overload_bypass`、`filtered_total`、`tunnel_dial_fail` 等运行计数，用于快速区分“未开 nft / SNI 透传 / ECH 透传 / 记录被过滤”。
 
 ## 已在路由器上的验证结果
 
@@ -234,6 +254,12 @@ uci commit mitmcap
 - `block_quic=1` 时 `curl --http3-only` 约 1 秒失败，`curl --http3` 自动回落 TCP HTTP/2 并成功被捕获；
 - 透明模式在 UI/API 中可即时开关：开启生成 nft 表并捕获 flow，关闭立即删除表；
 - 路由器上通过 LuCI 启动项停止服务后 nft 表被删除，网络恢复。
+
+1.1.0 静默增强补充验证：
+
+- `--force-reinstall` 安装 `.ipk` 前后 `/etc/config/mitmcap` 的 MD5 完全一致（`conffiles` 生效）；
+- `record_mode=smart` 下 `example.com/app.js` 与 `OPTIONS /api/health` 照常转发源站（返回源站状态码）但 `filtered_total` +2、不占用 flow 槽位；`GET /api/health` 正常记录且 `HTTP/2.0`、`malformed_leaf=true`；
+- 用相同端口启动第二个 `transparent=1` 实例模拟端口冲突：进程立即报错退出（rc=1）且**未安装 nft 表**，正在运行的实例与网络不受影响。
 
 ## 构建与安装
 

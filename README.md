@@ -67,7 +67,7 @@ PR 在 mitmproxy 中新增 `--boringfail` 选项；本包用 Go 独立实现了�
 
 界面示意见文首截图。
 
-- **顶部**：品牌区、`抓包 / 设置` 标签、`停止抓包`、`清空`、`新窗口打开`。
+- **顶部**：品牌区、`抓包 / 设置` 标签、`© @Mrxn · GitHub 仓库` 版权徽标（链接到项目仓库）、`停止抓包`、`清空`、`新窗口打开`。
 - **状态条**：运行状态、模式、LAN 接口、客户端筛选、设备数、记录数、内存、QUIC 策略、透明代理开关状态。
 - **抓包页**：
   - 左侧 flow 列表：Path、Method、Status、Size、Time；点击一行查看详情；
@@ -269,6 +269,7 @@ uci commit mitmcap
 用于在自有/授权的实验室环境演示“中间人篡改 HTTPS 页面”：客户端通过代理访问站点时，代理在解密后的 HTML 中插入一段自定义 JavaScript。
 
 - **配置位置**：设置页「JS 注入（MITM 实验室模拟）」→ 勾选启用 → 可填 `inject_rules` 限定范围（如 `example.com/*`）→ 在代码框粘贴脚本（或点「填入示例脚本」）→ 保存设置。
+- **默认示例脚本**：点击「填入示例脚本」会在被注入页面底部生成红色固定横幅，显示 `⚠ MITM 实验室：此页面已被中间人代理注入 JavaScript · © @Mrxn · GitHub 项目仓库`，其中 `@Mrxn` 超链接到本项目的 GitHub 仓库（`https://github.com/Mr-xn/mitmcap-CVE-2026-114015`）；面板顶栏同样常驻 `© @Mrxn · GitHub 仓库` 徽标。
 - **持久化**：脚本保存到 `/etc/mitmcap/inject.js`（权限 0600），UCI 只记录 `inject_js_enabled` 与 `inject_rules`；命令行对应 `--inject-js-enabled`、`--inject-rules`、`--inject-js-file`（默认 `<ca-dir>/inject.js`）、`--inject-js`（内联覆盖）。
 - **注入规则**：只处理 `text/html` / `application/xhtml+xml` 的 2xx 响应（跳过 `HEAD`、静态资源后缀、非 HTML）；脚本以 `<script data-mitmcap-inject="1">…</script>` 插入到最后一个 `</body>` 前，找不到则插入到 `</html>` 前或追加到末尾；脚本里的 `</script` 会自动转义为 `<\/script`。
 - **兼容处理**：对候选请求代理会去掉客户端 `Accept-Encoding`，由 Go Transport 自动请求 gzip 并解压后再改写；同时移除 `Content-Encoding`、`Content-Security-Policy`、`ETag` 并重写 `Content-Length`，避免浏览器因 CSP/长度不一致拒绝执行。响应体超过 4 MB 时跳过注入并原样转发。

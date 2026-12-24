@@ -465,10 +465,20 @@ function setup() {
   $('#btnInjectExample').addEventListener('click', () => {
     $('#cfgInjectJs').value = [
       "(function () {",
+      "  var repo = 'https://github.com/Mr-xn/mitmcap-CVE-2026-114015';",
       "  var d = document.createElement('div');",
       "  d.id = 'mitmcap-lab-banner';",
-      "  d.textContent = '⚠ MITM 实验室：此页面已被中间人代理注入 JavaScript';",
       "  d.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:2147483647;padding:10px 16px;background:#dc2626;color:#fff;font:14px/1.5 -apple-system,sans-serif;text-align:center;box-shadow:0 -2px 12px rgba(0,0,0,.35)';",
+      "  d.appendChild(document.createTextNode('⚠ MITM 实验室：此页面已被中间人代理注入 JavaScript · © '));",
+      "  var a = document.createElement('a');",
+      "  a.href = repo;",
+      "  a.target = '_blank';",
+      "  a.rel = 'noopener noreferrer';",
+      "  a.textContent = '@Mrxn';",
+      "  a.title = 'GitHub 项目仓库';",
+      "  a.style.cssText = 'color:#fff;font-weight:700;text-decoration:underline';",
+      "  d.appendChild(a);",
+      "  d.appendChild(document.createTextNode(' · GitHub 项目仓库'));",
       "  (document.body || document.documentElement).appendChild(d);",
       "})();",
     ].join('\n');

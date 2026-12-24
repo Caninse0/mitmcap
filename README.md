@@ -78,13 +78,14 @@ PR 在 mitmproxy 中新增 `--boringfail` 选项；本包用 Go 独立实现了�
 - **设置页**（支持 `http://<路由器IP>:18081/#settings` 直达）：
   - 上方左右并排：「拦截范围（防误伤）」（透明开关、`client_filter`、`include_domains`、`bypass_domains`、`bypass_cidrs`、`record_mode`/`include_rules`/`exclude_rules`）与「当前状态」（实时运行状态、模式、nft、连接/过滤/透传计数、端口、内存与版本）；
   - 下方三列紧凑卡片：「拦截模式」（`boringfail` / `ca` / `tunnel`）、「QUIC / HTTP/3」（`block_quic` 开关）、「本地 CA」（下载）；
+  - JS 注入卡片（MITM 实验室模拟）：开关、`inject_rules` 范围规则、脚本编辑框、「填入示例脚本」/「清空代码」；
   - 底部：保存设置按钮与原理摘要（CVE-2026-114015）。
 - **LuCI 入口**：服务 → MITM 抓包（内嵌 iframe）。如果 LuCI 使用 HTTPS，浏览器会阻止加载 HTTP 面板，请直接访问 `http://<路由器IP>:18081/`。
 - 修改设置后需点击“保存设置”；设置会写入 `/etc/config/mitmcap`，其中 `transparent` 会立即安装/删除 nftables 表。
 
 ## 参数与 UI 位置
 
-UI 的“设置”页目前支持 `mode`、`transparent`、`block_quic`、`client_filter`、`include_domains`、`bypass_domains`、`bypass_cidrs`、`record_mode`、`include_rules`、`exclude_rules`；端口、接口、`max_mitm_conns`、`enabled` 等仍通过 UCI / 启动项 / 命令行配置。
+UI 的“设置”页目前支持 `mode`、`transparent`、`block_quic`、`client_filter`、`include_domains`、`bypass_domains`、`bypass_cidrs`、`record_mode`、`include_rules`、`exclude_rules`、`inject_js_enabled`、`inject_rules`、`inject_js`（保存为 `/etc/mitmcap/inject.js`）；端口、接口、`max_mitm_conns`、`enabled` 等仍通过 UCI / 启动项 / 命令行配置。
 
 | 参数（UCI） | 默认值 | UI 位置 | 说明 |
 |---|---|---|---|
@@ -106,6 +107,9 @@ UI 的“设置”页目前支持 `mode`、`transparent`、`block_quic`、`clien
 | `include_rules` | 空 | 设置 → 拦截范围 → 包含规则 | 分号或换行分隔，可带 HTTP 方法前缀（如 `POST api.example.com/v1/*`、`example.com/app.js`）；`smart` 下命中强制记录，`rules` 下为唯一记录条件 |
 | `exclude_rules` | 空 | 设置 → 拦截范围 → 排除规则 | 分号或换行分隔，优先级高于 `include_rules` 和 `record_mode` |
 | `max_mitm_conns` | `128` | 不在面板内（UCI） | 同时终结 TLS 的 MITM 连接数上限（`max-mitm-conns`）。超出额度的透明 HTTPS 连接**直接原样隧道透传**，绝不因限流断网 |
+| `inject_js_enabled` | `0` | 设置 → JS 注入 → 启用页面 JS 注入 | 是否向解密后的 HTML 响应注入 `inject.js`；仅对 `text/html` / `application/xhtml+xml` 的 2xx 响应生效 |
+| `inject_rules` | 空 | 设置 → JS 注入 → 注入范围规则 | 分号或换行分隔，语法同 `include_rules`（可带方法，如 `GET example.com/*`）；留空=所有 HTML 页面 |
+| `inject.js`（文件） | 无 | 设置 → JS 注入 → 代码框 | 注入脚本内容保存在 `/etc/mitmcap/inject.js`（面板保存时原子写入，最大 64 KB）；也可用命令行 `--inject-js` 内联覆盖 |
 
 ### 配置文件
 
@@ -131,6 +135,8 @@ config mitmcap 'config'
 	option include_rules ''         # 分号/换行分隔
 	option exclude_rules ''         # 分号/换行分隔，优先级最高
 	option max_mitm_conns '128'     # 并发 MITM 连接上限，超出自动隧道透传
+	option inject_js_enabled '0'    # 1 = 向解密后的 HTML 注入 /etc/mitmcap/inject.js
+	option inject_rules ''          # 注入范围规则；空=所有 HTML 页面
 ```
 
 ## 安全默认值与防误伤
@@ -258,6 +264,17 @@ uci commit mitmcap
 - **缓存与日志有硬顶**：证书/真实链缓存上限 1024 条并每分钟清扫过期项；上游 HTTP Transport 按 `http`/`https` 共享复用连接池；TLS 握手失败、上游拨号失败等重复日志按类型每分钟最多打印 1 条，`http.Server` 错误日志同样限流，不会把路由器 `logread` 刷爆；
 - **可观测健康状态**：`GET /api/status` 额外返回 `nft_present`、`mitm_active_conns` / `max_mitm_conns`、`tls_term_total`、`tunnel_conns`、`ech_bypass`、`overload_bypass`、`filtered_total`、`tunnel_dial_fail` 等运行计数，用于快速区分“未开 nft / SNI 透传 / ECH 透传 / 记录被过滤”。
 
+## JS 注入（MITM 实验室模拟）
+
+用于在自有/授权的实验室环境演示“中间人篡改 HTTPS 页面”：客户端通过代理访问站点时，代理在解密后的 HTML 中插入一段自定义 JavaScript。
+
+- **配置位置**：设置页「JS 注入（MITM 实验室模拟）」→ 勾选启用 → 可填 `inject_rules` 限定范围（如 `example.com/*`）→ 在代码框粘贴脚本（或点「填入示例脚本」）→ 保存设置。
+- **持久化**：脚本保存到 `/etc/mitmcap/inject.js`（权限 0600），UCI 只记录 `inject_js_enabled` 与 `inject_rules`；命令行对应 `--inject-js-enabled`、`--inject-rules`、`--inject-js-file`（默认 `<ca-dir>/inject.js`）、`--inject-js`（内联覆盖）。
+- **注入规则**：只处理 `text/html` / `application/xhtml+xml` 的 2xx 响应（跳过 `HEAD`、静态资源后缀、非 HTML）；脚本以 `<script data-mitmcap-inject="1">…</script>` 插入到最后一个 `</body>` 前，找不到则插入到 `</html>` 前或追加到末尾；脚本里的 `</script` 会自动转义为 `<\/script`。
+- **兼容处理**：对候选请求代理会去掉客户端 `Accept-Encoding`，由 Go Transport 自动请求 gzip 并解压后再改写；同时移除 `Content-Encoding`、`Content-Security-Policy`、`ETag` 并重写 `Content-Length`，避免浏览器因 CSP/长度不一致拒绝执行。响应体超过 4 MB 时跳过注入并原样转发。
+- **可观测**：`/api/status` 增加 `inject_js_enabled`、`inject_js`、`inject_rules`、`inject_total`；状态条/当前状态显示已注入次数，被注入的 flow 在详情中带 `JS injected` 标记（`injected: true`）。
+- **安全边界**：该功能会主动修改页面内容，仅用于你拥有或已获明确授权的测试设备与站点；不要在共享/生产网络长期开启。关闭开关或清空代码后立即停止注入。
+
 ## 已在路由器上的验证结果
 
 验证环境：OpenWrt / ImmortalWrt 路由器，与 OpenClash 共存运行。
@@ -312,6 +329,8 @@ mitmcap/
 ├── proxy.go             # 透明/显式代理、HTTP 转发
 ├── certs.go             # CA、畸形叶证书、上游链缓存
 ├── filters.go           # include/bypass 域名匹配
+├── inject.go            # HTML 响应 JS 注入（实验室模拟）
+├── inject_test.go       # JS 注入单测
 ├── sni.go               # ClientHello/SNI 预读、隧道透传
 ├── nft.go               # nftables 规则生成
 ├── flows.go             # flow 环形缓冲
@@ -327,6 +346,7 @@ mitmcap/
 
 - 只实现 HTTP/1.1 与 HTTP/2；WebSocket/HTTP3 未做专门处理；
 - `boringfail` 依赖目标站真实证书链，链获取失败时会回退到本地 CA；
+- JS 注入只改写 2xx 的 HTML 响应（≤4 MB）；上游强制返回 `br`/`zstd` 等非 gzip 压缩时自动跳过并记录限流日志；
 - 旧内核/旧客户端兼容性取决于目标 Apple 客户端是否受 CVE-2026-114015 影响；
 - 本包用于授权的自有网络测试，不要用于未经授权的流量拦截。
 

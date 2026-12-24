@@ -219,6 +219,9 @@ body {
 .hint { margin-top: 10px; color: var(--muted); font-size: 11.5px; line-height: 1.65; background: var(--panel-2); border-radius: 8px; padding: 9px 10px; }
 .settings-actions { margin: 16px 0; display: flex; justify-content: flex-end; }
 .note-card { margin-top: 4px; }
+.inject-card { margin-top: 14px; }
+.code-input { resize: vertical; min-height: 110px; line-height: 1.55; }
+.inject-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
 .note-card .card-text { margin-bottom: 0; }
 
 .footer {

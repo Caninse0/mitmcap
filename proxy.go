@@ -36,14 +36,17 @@ type Proxy struct {
 	nftPresent  bool
 	startTime   time.Time
 
-	filtersMu      sync.RWMutex
-	clientFilter   string
-	includeDomains string
-	bypassDomains  string
-	bypassCIDRs    string
-	recordMode     string
-	includeRules   string
-	excludeRules   string
+	filtersMu       sync.RWMutex
+	clientFilter    string
+	includeDomains  string
+	bypassDomains   string
+	bypassCIDRs     string
+	recordMode      string
+	includeRules    string
+	excludeRules    string
+	injectJSEnabled bool
+	injectJS        string
+	injectRules     string
 
 	servers   []*http.Server
 	listeners []net.Listener
@@ -56,22 +59,25 @@ type Proxy struct {
 
 func NewProxy(cfg *Config, store *FlowStore, certs *CertManager) *Proxy {
 	return &Proxy{
-		cfg:            cfg,
-		store:          store,
-		certs:          certs,
-		mode:           cfg.Mode,
-		blockQuic:      cfg.BlockQUIC,
-		transparent:    cfg.Transparent,
-		startTime:      time.Now(),
-		clientFilter:   cfg.ClientFilter,
-		includeDomains: cfg.IncludeDomains,
-		bypassDomains:  cfg.BypassDomains,
-		bypassCIDRs:    cfg.BypassCIDRs,
-		recordMode:     cfg.RecordMode,
-		includeRules:   cfg.IncludeRules,
-		excludeRules:   cfg.ExcludeRules,
-		mitmSem:        make(chan struct{}, cfg.MaxMITMConns),
-		transports:     make(map[string]*http.Transport),
+		cfg:             cfg,
+		store:           store,
+		certs:           certs,
+		mode:            cfg.Mode,
+		blockQuic:       cfg.BlockQUIC,
+		transparent:     cfg.Transparent,
+		startTime:       time.Now(),
+		clientFilter:    cfg.ClientFilter,
+		includeDomains:  cfg.IncludeDomains,
+		bypassDomains:   cfg.BypassDomains,
+		bypassCIDRs:     cfg.BypassCIDRs,
+		recordMode:      cfg.RecordMode,
+		includeRules:    cfg.IncludeRules,
+		excludeRules:    cfg.ExcludeRules,
+		injectJSEnabled: cfg.InjectJSEnabled,
+		injectJS:        cfg.InjectJS,
+		injectRules:     cfg.InjectRules,
+		mitmSem:         make(chan struct{}, cfg.MaxMITMConns),
+		transports:      make(map[string]*http.Transport),
 	}
 }
 
@@ -426,7 +432,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, r.Body)
 	if err != nil {
-		p.finishFlow(flowID, flow, start, 0, nil, 0, reqBuf.Bytes(), nil, err)
+		p.finishFlow(flowID, flow, start, 0, nil, 0, reqBuf.Bytes(), nil, false, err)
 		http.Error(w, "mitmcap: "+err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -439,31 +445,37 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	outReq = outReq.WithContext(context.WithValue(outReq.Context(), ctxDialAddr, dialAddr))
+	if p.injectCandidate(r.Method, hostOnly, path) {
+		// Let Go's transport add Accept-Encoding: gzip and transparently
+		// decompress, so injectResponseBody sees plain HTML without having to
+		// handle Content-Encoding variants (br/zstd) itself.
+		outReq.Header.Del("Accept-Encoding")
+	}
 	resp, err := p.transportFor(scheme).RoundTrip(outReq)
 	if err != nil {
-		p.finishFlow(flowID, flow, start, 0, nil, 0, reqBuf.Bytes(), nil, err)
+		p.finishFlow(flowID, flow, start, 0, nil, 0, reqBuf.Bytes(), nil, false, err)
 		http.Error(w, "mitmcap upstream error: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 
+	bodyReader, injected := p.injectResponseBody(r.Method, hostOnly, path, resp)
 	copyHeader(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	var respBuf limitedBuffer
 	respBuf.limit = maxBody
-	var bodyReader io.Reader = resp.Body
 	if recording {
-		bodyReader = io.TeeReader(resp.Body, &respBuf)
+		bodyReader = io.TeeReader(bodyReader, &respBuf)
 	}
 	n, copyErr := io.Copy(w, bodyReader)
 	if copyErr != nil {
-		p.finishFlow(flowID, flow, start, resp.StatusCode, resp.Header, resp.ContentLength, reqBuf.Bytes(), respBuf.Bytes(), copyErr)
+		p.finishFlow(flowID, flow, start, resp.StatusCode, resp.Header, resp.ContentLength, reqBuf.Bytes(), respBuf.Bytes(), injected, copyErr)
 		return
 	}
-	p.finishFlow(flowID, flow, start, resp.StatusCode, resp.Header, n, reqBuf.Bytes(), respBuf.Bytes(), nil)
+	p.finishFlow(flowID, flow, start, resp.StatusCode, resp.Header, n, reqBuf.Bytes(), respBuf.Bytes(), injected, nil)
 }
 
-func (p *Proxy) finishFlow(flowID int64, flow *Flow, start time.Time, status int, respHeader http.Header, size int64, reqBody, respBody []byte, err error) {
+func (p *Proxy) finishFlow(flowID int64, flow *Flow, start time.Time, status int, respHeader http.Header, size int64, reqBody, respBody []byte, injected bool, err error) {
 	if flowID == 0 {
 		return
 	}
@@ -493,6 +505,7 @@ func (p *Proxy) finishFlow(flowID int64, flow *Flow, start time.Time, status int
 		f.RequestBodyB64 = reqB64
 		f.ResponseBody = respStr
 		f.ResponseBodyB64 = respB64
+		f.Injected = injected
 		if err != nil {
 			f.Error = err.Error()
 		}
@@ -516,6 +529,9 @@ func proxyRequestUnrecorded(p *Proxy, w http.ResponseWriter, r *http.Request, sc
 		outReq.Body = nil
 	}
 	outReq = outReq.WithContext(context.WithValue(outReq.Context(), ctxDialAddr, dialAddr))
+	if p.injectCandidate(r.Method, hostOnly, path) {
+		outReq.Header.Del("Accept-Encoding")
+	}
 	resp, err := p.transportFor(scheme).RoundTrip(outReq)
 	if err != nil {
 		logRate("unrec-upstream|"+host, "upstream error for %s: %v", host, err)
@@ -523,9 +539,10 @@ func proxyRequestUnrecorded(p *Proxy, w http.ResponseWriter, r *http.Request, sc
 		return
 	}
 	defer resp.Body.Close()
+	bodyReader, _ := p.injectResponseBody(r.Method, hostOnly, path, resp)
 	copyHeader(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	_, _ = io.Copy(w, bodyReader)
 }
 
 // transportFor returns a shared transport per scheme. The per-request dial

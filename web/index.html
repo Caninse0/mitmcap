@@ -151,6 +151,28 @@
             <div class="ca-action"><a class="btn" href="/api/ca.crt" download="mitmcap-ca.crt">下载 mitmcap-ca.crt</a></div>
           </div>
         </div>
+        <div class="card inject-card">
+          <div class="card-title">JS 注入（MITM 实验室模拟）</div>
+          <label class="check" style="margin-bottom:10px">
+            <input id="cfgInjectEnabled" type="checkbox">
+            <span><b>启用页面 JS 注入</b>（仅对解密后的 HTML 响应生效；模拟中间人篡改页面）</span>
+          </label>
+          <label class="field">
+            <span>注入范围规则 inject_rules（分号或换行分隔，可带方法，如 GET example.com/*；留空=所有 HTML 页面）</span>
+            <input id="cfgInjectRules" class="text-input" type="text" placeholder="例：example.com/*（可选）">
+          </label>
+          <label class="field">
+            <span>注入的 JavaScript 代码（保存到 /etc/mitmcap/inject.js；最大 64 KB）</span>
+            <textarea id="cfgInjectJs" class="text-input code-input" rows="6" spellcheck="false" placeholder="例：(function(){ document.title = '[MITM] ' + document.title; })();"></textarea>
+          </label>
+          <div class="inject-actions">
+            <button id="btnInjectExample" class="btn" type="button">填入示例脚本</button>
+            <button id="btnInjectClear" class="btn" type="button">清空代码</button>
+          </div>
+          <div class="hint">
+            只注入 <code>text/html</code> / <code>application/xhtml+xml</code> 的 2xx 响应：脚本插入到 <code>&lt;/body&gt;</code> 前（无则 <code>&lt;/html&gt;</code> 前或末尾），自动移除 CSP/ETag 并重写 Content-Length；代理会在这些请求上去掉 Accept-Encoding，由上游 gzip 自动解压后再改写。仅用于你拥有或已获授权的实验室环境。
+          </div>
+        </div>
         <div class="settings-actions">
           <button id="btnSaveCfg" class="btn btn-primary">保存设置</button>
         </div>

@@ -43,6 +43,7 @@ type Flow struct {
 	CertIssuer    string `json:"cert_issuer,omitempty"`
 	ChainLen      int    `json:"chain_len,omitempty"`
 	MalformedLeaf bool   `json:"malformed_leaf,omitempty"`
+	Injected      bool   `json:"injected,omitempty"`
 	Error         string `json:"error,omitempty"`
 }
 
@@ -61,6 +62,7 @@ type FlowSummary struct {
 	Done          bool   `json:"done"`
 	TLSMode       string `json:"tls_mode,omitempty"`
 	MalformedLeaf bool   `json:"malformed_leaf,omitempty"`
+	Injected      bool   `json:"injected,omitempty"`
 	Error         string `json:"error,omitempty"`
 }
 
@@ -127,7 +129,7 @@ func (s *FlowStore) List() []FlowSummary {
 			ID: f.ID, Time: f.Time, ClientIP: f.ClientIP, Method: f.Method,
 			Scheme: f.Scheme, Host: f.Host, Path: f.Path, Proto: f.Proto,
 			Status: f.Status, Size: f.Size, Duration: f.Duration, Done: f.Done,
-			TLSMode: f.TLSMode, MalformedLeaf: f.MalformedLeaf, Error: f.Error,
+			TLSMode: f.TLSMode, MalformedLeaf: f.MalformedLeaf, Injected: f.Injected, Error: f.Error,
 		})
 	}
 	return out

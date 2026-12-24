@@ -19,4 +19,5 @@ type proxyStats struct {
 	overloadBypass counter
 	mitmConns      counter // gauge
 	tlsDialOrigDst counter
+	injectTotal    counter
 }

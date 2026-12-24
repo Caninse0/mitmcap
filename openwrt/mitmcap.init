@@ -26,6 +26,8 @@ start_service() {
 	config_get record_mode config record_mode smart
 	config_get include_rules config include_rules ''
 	config_get exclude_rules config exclude_rules ''
+	config_get_bool inject_js_enabled config inject_js_enabled 0
+	config_get inject_rules config inject_rules ''
 
 	# Pre-flight checks: binary must run on this architecture and nft must exist.
 	if [ ! -x "/usr/bin/mitmcap" ] || ! "/usr/bin/mitmcap" --version >/dev/null 2>&1; then
@@ -75,7 +77,9 @@ start_service() {
 		--max-mitm-conns "$max_mitm_conns" \
 		--record-mode "$record_mode" \
 		--include-rules "$include_rules" \
-		--exclude-rules "$exclude_rules"
+		--exclude-rules "$exclude_rules" \
+		--inject-js-enabled="$inject_js_enabled" \
+		--inject-rules "$inject_rules"
 	# respawn delay threshold max_restarts: restart after 5s on crash, give up after 5 crashes in 3600s
 	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 1

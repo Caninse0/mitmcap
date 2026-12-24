@@ -51,6 +51,11 @@ type statusResponse struct {
 	OverloadBypass  int64  `json:"overload_bypass"`
 	TunnelDialFail  int64  `json:"tunnel_dial_fail"`
 	FilteredTotal   int64  `json:"filtered_total"`
+
+	InjectJSEnabled bool   `json:"inject_js_enabled"`
+	InjectJS        string `json:"inject_js"`
+	InjectRules     string `json:"inject_rules"`
+	InjectTotal     int64  `json:"inject_total"`
 }
 
 func (p *Proxy) status() statusResponse {
@@ -62,6 +67,7 @@ func (p *Proxy) status() statusResponse {
 	p.mu.RUnlock()
 	clientFilter, includeDomains, bypassDomains, bypassCIDRs := p.getFilters()
 	recMode, incRules, excRules := p.getRecordConfig()
+	injEnabled, injJS, injRules := p.getInjectConfig()
 	return statusResponse{
 		Running:         true,
 		Paused:          p.store.Paused(),
@@ -96,6 +102,10 @@ func (p *Proxy) status() statusResponse {
 		OverloadBypass:  p.stats.overloadBypass.Load(),
 		TunnelDialFail:  p.stats.tunnelDialFail.Load(),
 		FilteredTotal:   p.store.FilteredCount(),
+		InjectJSEnabled: injEnabled,
+		InjectJS:        injJS,
+		InjectRules:     injRules,
+		InjectTotal:     p.stats.injectTotal.Load(),
 	}
 }
 
@@ -168,17 +178,20 @@ func (p *Proxy) apiHandler() http.Handler {
 			return
 		}
 		var req struct {
-			Mode           *string `json:"mode"`
-			BlockQuic      *bool   `json:"block_quic"`
-			Transparent    *bool   `json:"transparent"`
-			Paused         *bool   `json:"paused"`
-			ClientFilter   *string `json:"client_filter"`
-			IncludeDomains *string `json:"include_domains"`
-			BypassDomains  *string `json:"bypass_domains"`
-			BypassCIDRs    *string `json:"bypass_cidrs"`
-			RecordMode     *string `json:"record_mode"`
-			IncludeRules   *string `json:"include_rules"`
-			ExcludeRules   *string `json:"exclude_rules"`
+			Mode            *string `json:"mode"`
+			BlockQuic       *bool   `json:"block_quic"`
+			Transparent     *bool   `json:"transparent"`
+			Paused          *bool   `json:"paused"`
+			ClientFilter    *string `json:"client_filter"`
+			IncludeDomains  *string `json:"include_domains"`
+			BypassDomains   *string `json:"bypass_domains"`
+			BypassCIDRs     *string `json:"bypass_cidrs"`
+			RecordMode      *string `json:"record_mode"`
+			IncludeRules    *string `json:"include_rules"`
+			ExcludeRules    *string `json:"exclude_rules"`
+			InjectJSEnabled *bool   `json:"inject_js_enabled"`
+			InjectJS        *string `json:"inject_js"`
+			InjectRules     *string `json:"inject_rules"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "bad json", http.StatusBadRequest)
@@ -190,6 +203,7 @@ func (p *Proxy) apiHandler() http.Handler {
 		oldTrans := p.getTransparent()
 		oldC, oldI, oldB, oldBC := p.getFilters()
 		oldRM, oldIR, oldER := p.getRecordConfig()
+		oldInjEnabled, oldInjJS, oldInjRules := p.getInjectConfig()
 
 		newMode := oldMode
 		if req.Mode != nil {
@@ -250,6 +264,30 @@ func (p *Proxy) apiHandler() http.Handler {
 		if req.ExcludeRules != nil {
 			newER = *req.ExcludeRules
 		}
+
+		newInjEnabled := oldInjEnabled
+		if req.InjectJSEnabled != nil {
+			newInjEnabled = *req.InjectJSEnabled
+		}
+		newInjJS := oldInjJS
+		if req.InjectJS != nil {
+			if len(*req.InjectJS) > maxInjectJSSize {
+				http.Error(w, "inject_js too large (max 64 KB)", http.StatusBadRequest)
+				return
+			}
+			newInjJS = *req.InjectJS
+		}
+		newInjRules := oldInjRules
+		if req.InjectRules != nil {
+			newInjRules = *req.InjectRules
+		}
+		if newInjJS != oldInjJS {
+			if err := saveInjectJS(p.cfg, newInjJS); err != nil {
+				http.Error(w, "save inject.js: "+err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+
 		p.setRecordConfig(newRM, newIR, newER)
 
 		nftChanged := newTrans != oldTrans || newBQ != oldBQ || newC != oldC || newBC != oldBC
@@ -281,7 +319,8 @@ func (p *Proxy) apiHandler() http.Handler {
 		if req.Paused != nil {
 			p.store.SetPaused(*req.Paused)
 		}
-		persistConfigUCI(newMode, newBQ, newTrans, newC, newI, newB, newBC, newRM, newIR, newER)
+		p.setInjectConfig(newInjEnabled, newInjJS, newInjRules)
+		persistConfigUCI(newMode, newBQ, newTrans, newC, newI, newB, newBC, newRM, newIR, newER, newInjEnabled, newInjRules)
 		writeJSON(w, p.status())
 	})
 	mux.HandleFunc("/api/ca.crt", func(w http.ResponseWriter, r *http.Request) {
@@ -317,18 +356,20 @@ func boolUCI(b bool) string {
 	return "0"
 }
 
-func persistConfigUCI(mode string, blockQuic, transparent bool, client, include, bypass, bypassCIDRs, recordMode, includeRules, excludeRules string) {
+func persistConfigUCI(mode string, blockQuic, transparent bool, client, include, bypass, bypassCIDRs, recordMode, includeRules, excludeRules string, injectJSEnabled bool, injectRules string) {
 	vals := map[string]string{
-		"mode":            mode,
-		"block_quic":      boolUCI(blockQuic),
-		"transparent":     boolUCI(transparent),
-		"client_filter":   client,
-		"include_domains": include,
-		"bypass_domains":  bypass,
-		"bypass_cidrs":    bypassCIDRs,
-		"record_mode":     recordMode,
-		"include_rules":   includeRules,
-		"exclude_rules":   excludeRules,
+		"mode":              mode,
+		"block_quic":        boolUCI(blockQuic),
+		"transparent":       boolUCI(transparent),
+		"client_filter":     client,
+		"include_domains":   include,
+		"bypass_domains":    bypass,
+		"bypass_cidrs":      bypassCIDRs,
+		"record_mode":       recordMode,
+		"include_rules":     includeRules,
+		"exclude_rules":     excludeRules,
+		"inject_js_enabled": boolUCI(injectJSEnabled),
+		"inject_rules":      injectRules,
 	}
 	for k, v := range vals {
 		if err := exec.Command("uci", "set", "mitmcap.config."+k+"="+v).Run(); err != nil {

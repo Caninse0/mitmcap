@@ -33,6 +33,10 @@ type Config struct {
 	RecordMode      string
 	IncludeRules    string
 	ExcludeRules    string
+	InjectJSEnabled bool
+	InjectJS        string
+	InjectJSFile    string
+	InjectRules     string
 	UpstreamTimeout time.Duration
 }
 
@@ -57,6 +61,10 @@ func main() {
 	flag.StringVar(&cfg.RecordMode, "record-mode", recordModeSmart, "in-memory flow recording filter: smart, rules, all (traffic forwarding is unaffected)")
 	flag.StringVar(&cfg.IncludeRules, "include-rules", "", "newline/semicolon separated flow include rules (method + host/path glob)")
 	flag.StringVar(&cfg.ExcludeRules, "exclude-rules", "", "newline/semicolon separated flow exclude rules (highest priority)")
+	flag.BoolVar(&cfg.InjectJSEnabled, "inject-js-enabled", false, "inject JavaScript into decrypted HTML pages (lab simulation only)")
+	flag.StringVar(&cfg.InjectJS, "inject-js", "", "inline JavaScript payload for injection (overrides inject-js-file)")
+	flag.StringVar(&cfg.InjectJSFile, "inject-js-file", "", "path to JavaScript payload file (default: <ca-dir>/inject.js)")
+	flag.StringVar(&cfg.InjectRules, "inject-rules", "", "newline/semicolon separated rules limiting JS injection (method + host/path glob; empty = all HTML)")
 	flag.DurationVar(&cfg.UpstreamTimeout, "upstream-timeout", 10*time.Second, "upstream TLS/connect timeout")
 	showVersion := flag.Bool("version", false, "print version")
 	dumpNft := flag.Bool("dump-nft", false, "print generated nftables rules and exit without applying them")
@@ -87,6 +95,16 @@ func main() {
 	if cfg.MaxMITMConns < 4 {
 		cfg.MaxMITMConns = 4
 	}
+	if cfg.InjectJSEnabled {
+		js, err := loadInjectJS(cfg)
+		if err != nil {
+			// Fail-open: keep the service running without injection if the payload
+			// file is missing/unreadable/oversized.
+			log.Printf("inject: disabled payload (%s): %v", injectFilePath(cfg), err)
+		} else {
+			cfg.InjectJS = js
+		}
+	}
 
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	store := NewFlowStore(cfg.MaxFlows)
@@ -103,8 +121,8 @@ func main() {
 		p.Stop()
 		log.Fatalf("start: %v", err)
 	}
-	log.Printf("mitmcap %s started: mode=%s record-mode=%s api=%s http=%s https=%s explicit=%s transparent=%v block-quic=%v max-mitm-conns=%d",
-		version, cfg.Mode, strings.TrimSpace(cfg.RecordMode), cfg.APIListen, cfg.HTTPListen, cfg.HTTPSListen, cfg.ExplicitListen, cfg.Transparent, cfg.BlockQUIC, cfg.MaxMITMConns)
+	log.Printf("mitmcap %s started: mode=%s record-mode=%s api=%s http=%s https=%s explicit=%s transparent=%v block-quic=%v max-mitm-conns=%d inject-js=%v",
+		version, cfg.Mode, strings.TrimSpace(cfg.RecordMode), cfg.APIListen, cfg.HTTPListen, cfg.HTTPSListen, cfg.ExplicitListen, cfg.Transparent, cfg.BlockQUIC, cfg.MaxMITMConns, cfg.InjectJSEnabled)
 
 	sig := make(chan os.Signal, 2)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)

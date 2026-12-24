@@ -1,0 +1,149 @@
+name: Build OpenWrt packages & Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag (e.g. v1.1.0). Existing release assets with same names are replaced.'
+        required: true
+        default: 'v1.1.0'
+        type: string
+      upload_release:
+        description: 'Upload .ipk assets to the GitHub Release (uncheck to only build artifacts)'
+        required: true
+        default: true
+        type: boolean
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Cross-compile OpenWrt .ipk packages
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Determine release tag and package version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag_name }}"
+          else
+            TAG="${GITHUB_REF#refs/tags/}"
+          fi
+          TAG="$(echo "$TAG" | xargs)"
+          if ! echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)?$'; then
+            echo "Invalid tag_name '$TAG' (expected e.g. v1.1.0)" >&2
+            exit 1
+          fi
+          BASE="${TAG#v}"
+          PKGVER="${BASE}-1"
+          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+          echo "base_version=$BASE" >> "$GITHUB_OUTPUT"
+          echo "pkg_version=$PKGVER" >> "$GITHUB_OUTPUT"
+          echo "Tag=$TAG  Package version=$PKGVER"
+
+      - name: Sync version constants with tag
+        run: |
+          sed -i "s/^VERSION = .*/VERSION = \"${{ steps.ver.outputs.pkg_version }}\"/" scripts/build_ipk.py
+          sed -i "s/^const version = .*/const version = \"${{ steps.ver.outputs.base_version }}\"/" main.go
+          grep -n '^VERSION' scripts/build_ipk.py
+          grep -n '^const version' main.go
+
+      - name: Vet and unit tests
+        run: |
+          go vet ./...
+          go test ./... -count=1
+
+      - name: Build all architecture packages
+        run: |
+          python3 scripts/build_ipk.py --all
+          cd build
+          sha256sum mitmcap_*.ipk luci-app-mitmcap_*.ipk > sha256sums.txt
+          zip -q mitmcap-${{ steps.ver.outputs.pkg_version }}-all-packages.zip mitmcap_*.ipk luci-app-mitmcap_*.ipk sha256sums.txt
+          ls -lh *.ipk sha256sums.txt *.zip
+          sha256sum -c sha256sums.txt
+
+      - name: Upload build artifacts to workflow run
+        uses: actions/upload-artifact@v4
+        with:
+          name: mitmcap-${{ steps.ver.outputs.pkg_version }}-packages
+          path: |
+            build/*.ipk
+            build/sha256sums.txt
+            build/mitmcap-*-all-packages.zip
+          if-no-files-found: error
+
+      - name: Create or update GitHub Release with packages
+        if: github.event_name == 'push' || inputs.upload_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag_name }}
+          name: mitmcap ${{ steps.ver.outputs.tag_name }}
+          generate_release_notes: true
+          body: |
+            OpenWrt / ImmortalWrt MITM 抓包工具预编译包（纯 Go 标准库静态编译，版本 `${{ steps.ver.outputs.pkg_version }}`）。
+
+            ### 按你的路由器固件架构选择下载
+
+            在路由器上执行 `opkg print-architecture` 查看对应的 `arch` 名称（注意：**arm64 在不同 OpenWrt target 下包名不同**，请严格按 `opkg print-architecture` 输出选择）：
+
+            | 包文件后缀 | 适用架构 / 常见设备 |
+            |---|---|
+            | `mitmcap_${{ steps.ver.outputs.pkg_version }}_aarch64_generic.ipk` | `aarch64_generic`：NanoPi R4S / R4SE / R2S Plus、树莓派 5 等多数 Rockchip RK3399/RK3568 与通用 arm64 |
+            | `mitmcap_${{ steps.ver.outputs.pkg_version }}_aarch64_cortex-a53.ipk` | `aarch64_cortex-a53`：联发科 Filogic 820/830/860 系列（如 MT7981 / MT7986 小米、红米、GL.iNet 部分机型） |
+            | `mitmcap_${{ steps.ver.outputs.pkg_version }}_aarch64_cortex-a72.ipk` | `aarch64_cortex-a72`：树莓派 4B / Compute Module 4（`bcm2711` target） |
+            | `mitmcap_${{ steps.ver.outputs.pkg_version }}_x86_64.ipk` | `x86_64`：x86 工控软路由（N100 / J4125 等） |
+            | `mitmcap_${{ steps.ver.outputs.pkg_version }}_arm_cortex-a7_neon-vfpv4.ipk` | `arm_cortex-a7_neon-vfpv4`：32 位 ARMv7 硬浮点设备（如部分斐讯 N1、Linksys、GL.iNet 旧款） |
+            | `mitmcap_${{ steps.ver.outputs.pkg_version }}_mipsel_24kc.ipk` | `mipsel_24kc`：小端 MIPS 24kc（如 MT7621 斐讯 K2P、红米 AC2100 等） |
+            | `mitmcap_${{ steps.ver.outputs.pkg_version }}_mips_24kc.ipk` | `mips_24kc`：大端 MIPS 24kc |
+            | `luci-app-mitmcap_${{ steps.ver.outputs.pkg_version }}_all.ipk` | **通用（所有架构都需要）**：LuCI 菜单入口「服务 → MITM 抓包」 |
+
+            也可以直接下载 `mitmcap-${{ steps.ver.outputs.pkg_version }}-all-packages.zip` 一次获取全部安装包与 `sha256sums.txt`。
+
+            ### 安装示例（先核对架构）
+
+            ```sh
+            opkg print-architecture
+            # 例：R4S 等输出 aarch64_generic；联发科 Filogic 输出 aarch64_cortex-a53
+
+            opkg install mitmcap_${{ steps.ver.outputs.pkg_version }}_<你的架构>.ipk luci-app-mitmcap_${{ steps.ver.outputs.pkg_version }}_all.ipk
+            ```
+
+            安装包已声明 `conffiles`，升级或 `--force-reinstall` 不会覆盖 `/etc/config/mitmcap` 中的已有配置。
+
+            ### 安全默认值（重要）
+
+            安装后服务默认关闭（`enabled=0`）。在 LuCI「系统 → 启动项」或 UCI 开启服务后，**透明代理也默认关闭**（仅 Web UI `http://<路由器IP>:18081/` 与显式代理 `18082` 可用，不影响任何现有网络）。
+
+            需要开启透明抓包时，务必同时设置客户端白名单 `client_filter` 和目标域名白名单 `include_domains`，否则非 Apple 客户端会因畸形证书校验失败无法访问网站：
+
+            ```sh
+            uci set mitmcap.config.enabled=1
+            uci set mitmcap.config.client_filter='<测试设备IP>/32'
+            uci set mitmcap.config.include_domains='example.com,apple.com'
+            uci commit mitmcap
+            /etc/init.d/mitmcap enable
+            /etc/init.d/mitmcap start
+            # 确认配置无误后再在 UI 设置页开启「启用透明代理」
+            ```
+
+            > 仅用于你拥有或已获明确授权的设备与网络安全测试。原理参考 mitmproxy PR #8731（CVE-2026-114015）。
+          files: |
+            build/*.ipk
+            build/sha256sums.txt
+            build/mitmcap-*-all-packages.zip

@@ -148,7 +148,25 @@ config mitmcap 'config'
 
 ### 安装
 
-请先按文末“构建与安装”自行编译生成 `.ipk`，再把两个安装包上传到路由器执行安装：
+可以直接从 [GitHub Releases](https://github.com/Mr-xn/mitmcap-CVE-2026-114015/releases) 下载预编译的 `.ipk`（由 GitHub Actions 手动触发自动打包），也可以按文末“构建与安装”自行编译。选择与你路由器匹配的架构包（在路由器上执行 `opkg print-architecture` 查看，注意 arm64 在不同 target 下的架构字符串不同）：
+
+| 包文件后缀 | 适用架构 / 常见设备 |
+|---|---|
+| `mitmcap_<版本>_aarch64_generic.ipk` | `aarch64_generic`：NanoPi R4S / R4SE、Rockchip RK3399/RK3568 等多数 arm64 |
+| `mitmcap_<版本>_aarch64_cortex-a53.ipk` | `aarch64_cortex-a53`：联发科 Filogic 820/830/860（MT7981 / MT7986） |
+| `mitmcap_<版本>_aarch64_cortex-a72.ipk` | `aarch64_cortex-a72`：树莓派 4B / CM4（bcm2711） |
+| `mitmcap_<版本>_x86_64.ipk` | `x86_64`：x86 工控软路由（N100 / J4125 等） |
+| `mitmcap_<版本>_arm_cortex-a7_neon-vfpv4.ipk` | `arm_cortex-a7_neon-vfpv4`：32 位 ARMv7 硬浮点设备 |
+| `mitmcap_<版本>_mipsel_24kc.ipk` | `mipsel_24kc`：小端 MIPS 24kc（MT7621 等） |
+| `mitmcap_<版本>_mips_24kc.ipk` | `mips_24kc`：大端 MIPS 24kc |
+| `luci-app-mitmcap_<版本>_all.ipk` | 通用 LuCI 入口包（所有架构通用） |
+
+下载对应架构的 `mitmcap_*.ipk` 与通用的 `luci-app-mitmcap_*_all.ipk` 上传到路由器后安装：
+
+```sh
+opkg print-architecture
+opkg install mitmcap_1.1.0-1_aarch64_generic.ipk luci-app-mitmcap_1.1.0-1_all.ipk
+```
 
 ```sh
 opkg install mitmcap_1.1.0-1_aarch64_generic.ipk luci-app-mitmcap_1.1.0-1_all.ipk
@@ -264,9 +282,10 @@ uci commit mitmcap
 
 ```sh
 cd /path/to/mitmcap
-python3 scripts/build_ipk.py
-# 产物：
+python3 scripts/build_ipk.py --all   # 构建全部 7 个架构包 + LuCI 包（不加 --all 默认仅 aarch64_generic）
+# 产物示例：
 # build/mitmcap_1.1.0-1_aarch64_generic.ipk
+# build/mitmcap_1.1.0-1_x86_64.ipk ...
 # build/luci-app-mitmcap_1.1.0-1_all.ipk
 ```
 
@@ -275,6 +294,15 @@ opkg install mitmcap_1.1.0-1_aarch64_generic.ipk luci-app-mitmcap_1.1.0-1_all.ip
 ```
 
 编译产物位于 `build/`（已在 `.gitignore` 中忽略，不进入 git 仓库）。
+
+### GitHub Actions 手动构建并更新 Release
+
+仓库内置 `.github/workflows/build-release.yml`：
+
+1. 在 GitHub 仓库页面进入 **Actions → Build OpenWrt packages & Release → Run workflow**；
+2. 填写 `tag_name`（例如 `v1.1.0`），确认 `upload_release` 勾选；
+3. 工作流会自动：校验版本格式 → 将 tag 中的版本号同步写入 `main.go` 与 `scripts/build_ipk.py` → `go vet` + `go test` → 交叉编译全部 7 个架构 `.ipk` 与 `luci-app-mitmcap` → 生成 `sha256sums.txt` 与全量 zip 包 → 在对应 Release（不存在则创建）上传/覆盖同名附件；
+4. 推送 `v*` 格式的 tag（如 `git tag v1.1.1 && git push origin v1.1.1`）也会自动触发同样的构建和 Release 上传。
 
 项目结构：
 

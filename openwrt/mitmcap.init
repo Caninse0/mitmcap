@@ -22,14 +22,42 @@ start_service() {
 	config_get bypass_domains config bypass_domains ''
 	config_get bypass_cidrs config bypass_cidrs ''
 	config_get max_flows config max_flows 500
+	config_get max_mitm_conns config max_mitm_conns 128
+	config_get record_mode config record_mode smart
+	config_get include_rules config include_rules ''
+	config_get exclude_rules config exclude_rules ''
 
+	# Pre-flight checks: binary must run on this architecture and nft must exist.
+	if [ ! -x "/usr/bin/mitmcap" ] || ! "/usr/bin/mitmcap" --version >/dev/null 2>&1; then
+		logger -t mitmcap "binary /usr/bin/mitmcap cannot run on this platform; refusing to start (fail-open)"
+		nft delete table inet mitmcap 2>/dev/null
+		return 0
+	fi
+	if ! command -v nft >/dev/null 2>&1; then
+		logger -t mitmcap "nft command not found; refusing to start (fail-open)"
+		return 0
+	fi
 	if [ "$transparent" = "1" ] && [ -z "$client_filter" ]; then
-		logger -t mitmcap "transparent=1 requires client_filter; refusing to start"
+		logger -t mitmcap "transparent=1 requires client_filter; refusing to start (fail-open)"
+		nft delete table inet mitmcap 2>/dev/null
 		return 0
 	fi
 
+	case "$mode" in boringfail|ca|tunnel) ;; *) mode=boringfail ;; esac
+	case "$record_mode" in smart|rules|all) ;; *) record_mode=smart ;; esac
+	case "$max_mitm_conns" in ''|*[!0-9]*) max_mitm_conns=128 ;; esac
+	[ "$max_mitm_conns" -ge 4 ] 2>/dev/null || max_mitm_conns=128
+	for p in proxy_port https_port explicit_port api_port; do
+		eval "val=\$$p"
+		case "$val" in ''|*[!0-9]*) eval "$p=0" ;; esac
+	done
+
+	# Remove stale nft table from previous runs; mitmcap installs its own table
+	# only after all 4 listeners have bound successfully.
+	nft delete table inet mitmcap 2>/dev/null
+
 	procd_open_instance
-	procd_set_param command /usr/bin/mitmcap \
+	procd_set_param command "/usr/bin/mitmcap" \
 		--api-listen "0.0.0.0:$api_port" \
 		--http-listen "0.0.0.0:$proxy_port" \
 		--https-listen "0.0.0.0:$https_port" \
@@ -43,8 +71,13 @@ start_service() {
 		--include-domains "$include_domains" \
 		--bypass-domains "$bypass_domains" \
 		--bypass-cidrs "$bypass_cidrs" \
-		--max-flows "$max_flows"
-	procd_set_param respawn
+		--max-flows "$max_flows" \
+		--max-mitm-conns "$max_mitm_conns" \
+		--record-mode "$record_mode" \
+		--include-rules "$include_rules" \
+		--exclude-rules "$exclude_rules"
+	# respawn delay threshold max_restarts: restart after 5s on crash, give up after 5 crashes in 3600s
+	procd_set_param respawn 3600 5 5
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_set_param file /etc/config/mitmcap
@@ -53,6 +86,10 @@ start_service() {
 
 stop_service() {
 	nft delete table inet mitmcap 2>/dev/null
+	# Ensure no orphaned binary instance survives (procd_kill runs after stop_service).
+	for pid in $(pidof mitmcap 2>/dev/null); do
+		kill "$pid" 2>/dev/null
+	done
 }
 
 reload_service() {

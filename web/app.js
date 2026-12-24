@@ -112,6 +112,8 @@ function renderStatus() {
     el('span', {}, '筛选 ', el('b', { text: st.client_filter || '全部' })),
     el('span', {}, '设备 ', el('b', { text: String(st.clients) })),
     el('span', {}, '记录 ', el('b', { text: `${st.flows} / ${st.max_flows}` })),
+    el('span', { title: '被 record_mode 过滤而未入库的请求数' }, '已滤 ', el('b', { text: String(st.filtered_total || 0) })),
+    el('span', { title: '当前正在终结 TLS 的 MITM 连接数 / 上限' }, 'MITM ', el('b', { text: `${st.mitm_active_conns || 0}/${st.max_mitm_conns || 0}` })),
     el('span', {}, '内存 ', el('b', { text: `${st.memory_mb} MB` })),
     el('span', {}, 'QUIC ', el('b', { text: st.block_quic ? '阻断' : '放行' })),
     el('span', {}, '透明 ', el('b', { text: st.transparent ? '开' : '关' })),
@@ -329,6 +331,9 @@ function populateSettings() {
   $('#cfgIncludeDomains').value = st.include_domains || '';
   $('#cfgBypassDomains').value = st.bypass_domains || '';
   $('#cfgBypassCidrs').value = st.bypass_cidrs || '';
+  $('#cfgRecordMode').value = st.record_mode || 'smart';
+  $('#cfgIncludeRules').value = st.include_rules || '';
+  $('#cfgExcludeRules').value = st.exclude_rules || '';
   const kv = $('#cfgStatus');
   kv.replaceChildren();
   const rows = [
@@ -344,6 +349,14 @@ function populateSettings() {
     ['API 端口', portOf(st.api_listen)],
     ['已连接设备', String(st.clients)],
     ['记录数', `${st.flows} / ${st.max_flows}`],
+    ['记录过滤模式', st.record_mode || 'smart'],
+    ['被过滤未记录请求', String(st.filtered_total || 0)],
+    ['nft 表已安装', st.nft_present ? '是' : '否'],
+    ['MITM 活跃连接 / 上限', `${st.mitm_active_conns || 0} / ${st.max_mitm_conns || 0}`],
+    ['SNI 预读次数', String(st.tls_peek_total || 0)],
+    ['累计解密连接 / 透传隧道', `${st.tls_term_total || 0} / ${st.tunnel_conns || 0}`],
+    ['ECH 自动透传 / 过载透传', `${st.ech_bypass || 0} / ${st.overload_bypass || 0}`],
+    ['隧道拨号失败累计', String(st.tunnel_dial_fail || 0)],
     ['内存', `${st.memory_mb} MB`],
     ['运行时长', formatDuration(st.uptime_sec * 1000)],
   ];
@@ -429,6 +442,9 @@ function setup() {
         include_domains: $('#cfgIncludeDomains').value.trim(),
         bypass_domains: $('#cfgBypassDomains').value.trim(),
         bypass_cidrs: $('#cfgBypassCidrs').value.trim(),
+        record_mode: $('#cfgRecordMode').value,
+        include_rules: $('#cfgIncludeRules').value.trim(),
+        exclude_rules: $('#cfgExcludeRules').value.trim(),
       };
       await api('/api/config', { method: 'POST', body });
       toast('设置已保存');

@@ -21,6 +21,7 @@ type ctxKey int
 const (
 	ctxOrigDst ctxKey = iota
 	ctxTarget
+	ctxDialAddr
 )
 
 type Proxy struct {
@@ -32,6 +33,7 @@ type Proxy struct {
 	mode        string
 	blockQuic   bool
 	transparent bool
+	nftPresent  bool
 	startTime   time.Time
 
 	filtersMu      sync.RWMutex
@@ -39,9 +41,14 @@ type Proxy struct {
 	includeDomains string
 	bypassDomains  string
 	bypassCIDRs    string
+	recordMode     string
+	includeRules   string
+	excludeRules   string
 
 	servers   []*http.Server
 	listeners []net.Listener
+	mitmSem   chan struct{}
+	stats     proxyStats
 
 	transportMu sync.Mutex
 	transports  map[string]*http.Transport
@@ -60,6 +67,10 @@ func NewProxy(cfg *Config, store *FlowStore, certs *CertManager) *Proxy {
 		includeDomains: cfg.IncludeDomains,
 		bypassDomains:  cfg.BypassDomains,
 		bypassCIDRs:    cfg.BypassCIDRs,
+		recordMode:     cfg.RecordMode,
+		includeRules:   cfg.IncludeRules,
+		excludeRules:   cfg.ExcludeRules,
+		mitmSem:        make(chan struct{}, cfg.MaxMITMConns),
 		transports:     make(map[string]*http.Transport),
 	}
 }
@@ -72,7 +83,7 @@ func (p *Proxy) Start() error {
 	}
 	p.listeners = append(p.listeners, apiLn)
 	go func() {
-		srv := &http.Server{Handler: p.apiHandler()}
+		srv := &http.Server{Handler: p.apiHandler(), ErrorLog: makeRateLogger()}
 		if err := srv.Serve(apiLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("api server: %v", err)
 		}
@@ -81,6 +92,7 @@ func (p *Proxy) Start() error {
 	// Transparent HTTP
 	httpLn, err := net.Listen("tcp", p.cfg.HTTPListen)
 	if err != nil {
+		_ = apiLn.Close()
 		return fmt.Errorf("listen HTTP %s: %w", p.cfg.HTTPListen, err)
 	}
 	p.listeners = append(p.listeners, httpLn)
@@ -88,6 +100,7 @@ func (p *Proxy) Start() error {
 		Handler:           http.HandlerFunc(p.handleHTTP),
 		ConnContext:       p.connContext,
 		ReadHeaderTimeout: 20 * time.Second,
+		ErrorLog:          makeRateLogger(),
 	}
 	p.servers = append(p.servers, httpSrv)
 	go func() {
@@ -99,6 +112,7 @@ func (p *Proxy) Start() error {
 	// Transparent HTTPS (TLS termination)
 	httpsLn, err := net.Listen("tcp", p.cfg.HTTPSListen)
 	if err != nil {
+		p.Stop()
 		return fmt.Errorf("listen HTTPS %s: %w", p.cfg.HTTPSListen, err)
 	}
 	p.listeners = append(p.listeners, httpsLn)
@@ -107,6 +121,7 @@ func (p *Proxy) Start() error {
 		ConnContext:       p.connContext,
 		TLSConfig:         p.tlsConfig(),
 		ReadHeaderTimeout: 20 * time.Second,
+		ErrorLog:          makeRateLogger(),
 	}
 	p.servers = append(p.servers, tlsSrv)
 	go func() {
@@ -118,6 +133,7 @@ func (p *Proxy) Start() error {
 	// Explicit HTTP proxy (also CONNECT MITM)
 	expLn, err := net.Listen("tcp", p.cfg.ExplicitListen)
 	if err != nil {
+		p.Stop()
 		return fmt.Errorf("listen explicit %s: %w", p.cfg.ExplicitListen, err)
 	}
 	p.listeners = append(p.listeners, expLn)
@@ -125,6 +141,7 @@ func (p *Proxy) Start() error {
 		Handler:           http.HandlerFunc(p.handleHTTP),
 		ConnContext:       p.connContext,
 		ReadHeaderTimeout: 20 * time.Second,
+		ErrorLog:          makeRateLogger(),
 	}
 	p.servers = append(p.servers, expSrv)
 	go func() {
@@ -156,6 +173,9 @@ func (p *Proxy) Stop() {
 		tr.CloseIdleConnections()
 	}
 	p.transportMu.Unlock()
+	if p.certs != nil {
+		p.certs.Close()
+	}
 }
 
 func (p *Proxy) getMode() string {
@@ -209,6 +229,48 @@ func (p *Proxy) setFilters(client, include, bypass, bypassCIDRs string) {
 	p.filtersMu.Unlock()
 }
 
+func (p *Proxy) getRecordConfig() (mode, include, exclude string) {
+	p.filtersMu.RLock()
+	defer p.filtersMu.RUnlock()
+	return p.recordMode, p.includeRules, p.excludeRules
+}
+
+func (p *Proxy) setRecordConfig(mode, include, exclude string) {
+	p.filtersMu.Lock()
+	p.recordMode = mode
+	p.includeRules = include
+	p.excludeRules = exclude
+	p.filtersMu.Unlock()
+}
+
+func (p *Proxy) tryAcquireMITM() bool {
+	select {
+	case p.mitmSem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *Proxy) releaseMITM() {
+	select {
+	case <-p.mitmSem:
+	default:
+	}
+}
+
+func (p *Proxy) nftInstalled() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.nftPresent
+}
+
+func (p *Proxy) setNftInstalled(v bool) {
+	p.mu.Lock()
+	p.nftPresent = v
+	p.mu.Unlock()
+}
+
 func (p *Proxy) connContext(ctx context.Context, c net.Conn) context.Context {
 	orig, target := connMeta(c)
 	if orig != "" {
@@ -256,7 +318,13 @@ func (p *Proxy) tlsConfig() *tls.Config {
 			if mode == "tunnel" {
 				return nil, errors.New("mitmcap: tunnel mode does not terminate TLS")
 			}
-			return p.certs.GetCertificate(host, port, mode)
+			dialTarget := ""
+			if orig != "" {
+				if h, pt, err := net.SplitHostPort(orig); err == nil && h != "" {
+					dialTarget = net.JoinHostPort(h, pt)
+				}
+			}
+			return p.certs.GetCertificate(host, port, mode, dialTarget)
 		},
 	}
 }
@@ -322,6 +390,12 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	recMode, incRules, excRules := p.getRecordConfig()
+	if !shouldRecordFlow(recMode, incRules, excRules, r.Method, hostOnly, path) {
+		p.store.IncFiltered()
+		proxyRequestUnrecorded(p, w, r, scheme, host, hostOnly, path, dialAddr)
+		return
+	}
 	mode := p.getMode()
 	flow := &Flow{
 		Time:           time.Now().Format(time.RFC3339Nano),
@@ -346,7 +420,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	maxBody := p.cfg.MaxBody
 	var reqBuf limitedBuffer
 	reqBuf.limit = maxBody
-	if r.Body != nil && r.Body != http.NoBody {
+	if recording && r.Body != nil && r.Body != http.NoBody {
 		r.Body = &teeReadCloser{rc: r.Body, w: &reqBuf}
 	}
 
@@ -364,8 +438,8 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 		outReq.Body = nil
 	}
 
-	tr := p.transportFor(scheme, dialAddr, hostOnly)
-	resp, err := tr.RoundTrip(outReq)
+	outReq = outReq.WithContext(context.WithValue(outReq.Context(), ctxDialAddr, dialAddr))
+	resp, err := p.transportFor(scheme).RoundTrip(outReq)
 	if err != nil {
 		p.finishFlow(flowID, flow, start, 0, nil, 0, reqBuf.Bytes(), nil, err)
 		http.Error(w, "mitmcap upstream error: "+err.Error(), http.StatusBadGateway)
@@ -425,34 +499,67 @@ func (p *Proxy) finishFlow(flowID int64, flow *Flow, start time.Time, status int
 	})
 }
 
-func (p *Proxy) transportFor(scheme, dialAddr, host string) *http.Transport {
-	key := scheme + "|" + dialAddr + "|" + host
+// proxyRequestUnrecorded forwards traffic without capturing body bytes or
+// allocating a flow slot; used when record_mode rules skip a noisy request.
+func proxyRequestUnrecorded(p *Proxy, w http.ResponseWriter, r *http.Request, scheme, host, hostOnly, path, dialAddr string) {
+	targetURL := scheme + "://" + host + path
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, r.Body)
+	if err != nil {
+		http.Error(w, "mitmcap: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	outReq.Header = cloneHeader(r.Header)
+	stripHopHeaders(outReq.Header)
+	outReq.Host = r.Host
+	outReq.ContentLength = r.ContentLength
+	if r.Body == nil || r.Body == http.NoBody {
+		outReq.Body = nil
+	}
+	outReq = outReq.WithContext(context.WithValue(outReq.Context(), ctxDialAddr, dialAddr))
+	resp, err := p.transportFor(scheme).RoundTrip(outReq)
+	if err != nil {
+		logRate("unrec-upstream|"+host, "upstream error for %s: %v", host, err)
+		http.Error(w, "mitmcap upstream error: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+	copyHeader(w.Header(), resp.Header)
+	w.WriteHeader(resp.StatusCode)
+	_, _ = io.Copy(w, resp.Body)
+}
+
+// transportFor returns a shared transport per scheme. The per-request dial
+// address (e.g. SO_ORIGINAL_DST) is passed via context so idle pools are reused
+// by hostname instead of creating unbounded transports per destination IP.
+func (p *Proxy) transportFor(scheme string) *http.Transport {
 	p.transportMu.Lock()
 	defer p.transportMu.Unlock()
-	if tr, ok := p.transports[key]; ok {
+	if tr, ok := p.transports[scheme]; ok {
 		return tr
 	}
 	tr := &http.Transport{
 		Proxy:                 nil,
 		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          32,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   8,
+		MaxConnsPerHost:       32,
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   p.cfg.UpstreamTimeout,
 		ResponseHeaderTimeout: 0,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: true,
-			ServerName:         host,
 			MinVersion:         tls.VersionTLS12,
 			NextProtos:         []string{"h2", "http/1.1"},
 		},
-	}
-	if dialAddr != "" {
-		tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if da, ok := ctx.Value(ctxDialAddr).(string); ok && da != "" {
+				addr = da
+			}
 			d := &net.Dialer{Timeout: p.cfg.UpstreamTimeout}
-			return d.DialContext(ctx, "tcp", dialAddr)
-		}
+			return d.DialContext(ctx, "tcp", addr)
+		},
 	}
-	p.transports[key] = tr
+	p.transports[scheme] = tr
 	return tr
 }
 
@@ -468,7 +575,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	clientConn, _, err := hj.Hijack()
 	if err != nil {
-		log.Printf("CONNECT hijack: %v", err)
+		logRate("hijack", "CONNECT hijack: %v", err)
 		return
 	}
 	target := r.Host
@@ -484,12 +591,15 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if h, _, err := net.SplitHostPort(target); err == nil {
 		hostOnly = h
 	}
-	if p.getMode() == "tunnel" || !p.shouldMITM(hostOnly) {
+	mitm := p.getMode() != "tunnel" && p.shouldMITM(hostOnly) && p.tryAcquireMITM()
+	if !mitm {
 		up, err := net.DialTimeout("tcp", target, p.cfg.UpstreamTimeout)
 		if err != nil {
+			logRate("connect-dial|"+target, "CONNECT dial %s failed: %v", target, err)
 			_ = clientConn.Close()
 			return
 		}
+		p.stats.tunnelConns.Inc()
 		done := make(chan struct{}, 2)
 		go func() {
 			_, _ = io.Copy(up, clientConn)
@@ -506,21 +616,29 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	defer p.releaseMITM()
+	p.stats.mitmConns.Inc()
+	p.stats.tlsTermTotal.Inc()
+	defer p.stats.mitmConns.Dec()
+
 	mc := &metaConn{Conn: clientConn, target: target}
+	_ = mc.SetDeadline(time.Now().Add(15 * time.Second))
 	tlsConn := tls.Server(mc, p.tlsConfig())
 	if err := tlsConn.Handshake(); err != nil {
-		log.Printf("CONNECT TLS handshake %s: %v", target, err)
+		logRate("connect-tls|"+target+"|"+err.Error(), "CONNECT TLS handshake %s failed: %v", target, err)
 		_ = tlsConn.Close()
 		return
 	}
+	_ = tlsConn.SetDeadline(time.Time{})
 	ln := &oneConnListener{conn: tlsConn}
 	srv := &http.Server{
 		Handler:     http.HandlerFunc(p.handleHTTP),
 		ConnContext: p.connContext,
 		TLSConfig:   p.tlsConfig(),
+		ErrorLog:    makeRateLogger(),
 	}
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, io.EOF) {
-		log.Printf("CONNECT serve %s: %v", target, err)
+		logRate("connect-serve|"+target, "CONNECT serve %s: %v", target, err)
 	}
 }
 

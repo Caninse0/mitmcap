@@ -37,6 +37,20 @@ type statusResponse struct {
 	IncludeDomains string `json:"include_domains"`
 	BypassDomains  string `json:"bypass_domains"`
 	BypassCIDRs    string `json:"bypass_cidrs"`
+
+	NftPresent      bool   `json:"nft_present"`
+	RecordMode      string `json:"record_mode"`
+	IncludeRules    string `json:"include_rules"`
+	ExcludeRules    string `json:"exclude_rules"`
+	MaxMITMConns    int    `json:"max_mitm_conns"`
+	MITMActiveConns int64  `json:"mitm_active_conns"`
+	TLSPeekTotal    int64  `json:"tls_peek_total"`
+	TLSTermTotal    int64  `json:"tls_term_total"`
+	TunnelConns     int64  `json:"tunnel_conns"`
+	ECHBypass       int64  `json:"ech_bypass"`
+	OverloadBypass  int64  `json:"overload_bypass"`
+	TunnelDialFail  int64  `json:"tunnel_dial_fail"`
+	FilteredTotal   int64  `json:"filtered_total"`
 }
 
 func (p *Proxy) status() statusResponse {
@@ -47,27 +61,41 @@ func (p *Proxy) status() statusResponse {
 	bq := p.blockQuic
 	p.mu.RUnlock()
 	clientFilter, includeDomains, bypassDomains, bypassCIDRs := p.getFilters()
+	recMode, incRules, excRules := p.getRecordConfig()
 	return statusResponse{
-		Running:        true,
-		Paused:         p.store.Paused(),
-		Mode:           mode,
-		BlockQuic:      bq,
-		Transparent:    p.getTransparent(),
-		APIListen:      p.cfg.APIListen,
-		HTTPListen:     p.cfg.HTTPListen,
-		HTTPSListen:    p.cfg.HTTPSListen,
-		ExplicitListen: p.cfg.ExplicitListen,
-		Flows:          p.store.Count(),
-		MaxFlows:       p.cfg.MaxFlows,
-		Clients:        p.store.ClientCount(),
-		MemoryMB:       ms.Alloc / 1024 / 1024,
-		UptimeSec:      int64(time.Since(p.startTime).Seconds()),
-		Version:        version,
-		LANIface:       p.cfg.LANIface,
-		ClientFilter:   clientFilter,
-		IncludeDomains: includeDomains,
-		BypassDomains:  bypassDomains,
-		BypassCIDRs:    bypassCIDRs,
+		Running:         true,
+		Paused:          p.store.Paused(),
+		Mode:            mode,
+		BlockQuic:       bq,
+		Transparent:     p.getTransparent(),
+		APIListen:       p.cfg.APIListen,
+		HTTPListen:      p.cfg.HTTPListen,
+		HTTPSListen:     p.cfg.HTTPSListen,
+		ExplicitListen:  p.cfg.ExplicitListen,
+		Flows:           p.store.Count(),
+		MaxFlows:        p.cfg.MaxFlows,
+		Clients:         p.store.ClientCount(),
+		MemoryMB:        ms.Alloc / 1024 / 1024,
+		UptimeSec:       int64(time.Since(p.startTime).Seconds()),
+		Version:         version,
+		LANIface:        p.cfg.LANIface,
+		ClientFilter:    clientFilter,
+		IncludeDomains:  includeDomains,
+		BypassDomains:   bypassDomains,
+		BypassCIDRs:     bypassCIDRs,
+		NftPresent:      p.nftInstalled(),
+		RecordMode:      recMode,
+		IncludeRules:    incRules,
+		ExcludeRules:    excRules,
+		MaxMITMConns:    p.cfg.MaxMITMConns,
+		MITMActiveConns: p.stats.mitmConns.Load(),
+		TLSPeekTotal:    p.stats.tlsPeekTotal.Load(),
+		TLSTermTotal:    p.stats.tlsTermTotal.Load(),
+		TunnelConns:     p.stats.tunnelConns.Load(),
+		ECHBypass:       p.stats.echBypass.Load(),
+		OverloadBypass:  p.stats.overloadBypass.Load(),
+		TunnelDialFail:  p.stats.tunnelDialFail.Load(),
+		FilteredTotal:   p.store.FilteredCount(),
 	}
 }
 
@@ -148,6 +176,9 @@ func (p *Proxy) apiHandler() http.Handler {
 			IncludeDomains *string `json:"include_domains"`
 			BypassDomains  *string `json:"bypass_domains"`
 			BypassCIDRs    *string `json:"bypass_cidrs"`
+			RecordMode     *string `json:"record_mode"`
+			IncludeRules   *string `json:"include_rules"`
+			ExcludeRules   *string `json:"exclude_rules"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			http.Error(w, "bad json", http.StatusBadRequest)
@@ -158,6 +189,7 @@ func (p *Proxy) apiHandler() http.Handler {
 		oldBQ := p.getBlockQuic()
 		oldTrans := p.getTransparent()
 		oldC, oldI, oldB, oldBC := p.getFilters()
+		oldRM, oldIR, oldER := p.getRecordConfig()
 
 		newMode := oldMode
 		if req.Mode != nil {
@@ -203,6 +235,23 @@ func (p *Proxy) apiHandler() http.Handler {
 			return
 		}
 
+		newRM, newIR, newER := oldRM, oldIR, oldER
+		if req.RecordMode != nil {
+			m, err := normalizeRecordConfig(*req.RecordMode)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			newRM = m
+		}
+		if req.IncludeRules != nil {
+			newIR = *req.IncludeRules
+		}
+		if req.ExcludeRules != nil {
+			newER = *req.ExcludeRules
+		}
+		p.setRecordConfig(newRM, newIR, newER)
+
 		nftChanged := newTrans != oldTrans || newBQ != oldBQ || newC != oldC || newBC != oldBC
 		p.setMode(newMode)
 		p.setBlockQuic(newBQ)
@@ -232,7 +281,7 @@ func (p *Proxy) apiHandler() http.Handler {
 		if req.Paused != nil {
 			p.store.SetPaused(*req.Paused)
 		}
-		persistConfigUCI(newMode, newBQ, newTrans, newC, newI, newB, newBC)
+		persistConfigUCI(newMode, newBQ, newTrans, newC, newI, newB, newBC, newRM, newIR, newER)
 		writeJSON(w, p.status())
 	})
 	mux.HandleFunc("/api/ca.crt", func(w http.ResponseWriter, r *http.Request) {
@@ -268,7 +317,7 @@ func boolUCI(b bool) string {
 	return "0"
 }
 
-func persistConfigUCI(mode string, blockQuic, transparent bool, client, include, bypass, bypassCIDRs string) {
+func persistConfigUCI(mode string, blockQuic, transparent bool, client, include, bypass, bypassCIDRs, recordMode, includeRules, excludeRules string) {
 	vals := map[string]string{
 		"mode":            mode,
 		"block_quic":      boolUCI(blockQuic),
@@ -277,6 +326,9 @@ func persistConfigUCI(mode string, blockQuic, transparent bool, client, include,
 		"include_domains": include,
 		"bypass_domains":  bypass,
 		"bypass_cidrs":    bypassCIDRs,
+		"record_mode":     recordMode,
+		"include_rules":   includeRules,
+		"exclude_rules":   excludeRules,
 	}
 	for k, v := range vals {
 		if err := exec.Command("uci", "set", "mitmcap.config."+k+"="+v).Run(); err != nil {

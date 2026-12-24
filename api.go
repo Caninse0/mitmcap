@@ -20,6 +20,7 @@ type statusResponse struct {
 	Running        bool   `json:"running"`
 	Paused         bool   `json:"paused"`
 	Mode           string `json:"mode"`
+	EmudhraOld     bool   `json:"emudhra_old"`
 	BlockQuic      bool   `json:"block_quic"`
 	Transparent    bool   `json:"transparent"`
 	APIListen      string `json:"api_listen"`
@@ -44,6 +45,7 @@ func (p *Proxy) status() statusResponse {
 	runtime.ReadMemStats(&ms)
 	p.mu.RLock()
 	mode := p.mode
+	eo := p.emudhraOld
 	bq := p.blockQuic
 	p.mu.RUnlock()
 	clientFilter, includeDomains, bypassDomains, bypassCIDRs := p.getFilters()
@@ -51,6 +53,7 @@ func (p *Proxy) status() statusResponse {
 		Running:        true,
 		Paused:         p.store.Paused(),
 		Mode:           mode,
+		EmudhraOld:     eo,
 		BlockQuic:      bq,
 		Transparent:    p.getTransparent(),
 		APIListen:      p.cfg.APIListen,
@@ -141,6 +144,7 @@ func (p *Proxy) apiHandler() http.Handler {
 		}
 		var req struct {
 			Mode           *string `json:"mode"`
+			EmudhraOld     *bool   `json:"emudhra_old"`
 			BlockQuic      *bool   `json:"block_quic"`
 			Transparent    *bool   `json:"transparent"`
 			Paused         *bool   `json:"paused"`
@@ -155,6 +159,7 @@ func (p *Proxy) apiHandler() http.Handler {
 		}
 
 		oldMode := p.getMode()
+		oldEO := p.getEmudhraOld()
 		oldBQ := p.getBlockQuic()
 		oldTrans := p.getTransparent()
 		oldC, oldI, oldB, oldBC := p.getFilters()
@@ -162,11 +167,15 @@ func (p *Proxy) apiHandler() http.Handler {
 		newMode := oldMode
 		if req.Mode != nil {
 			m := *req.Mode
-			if m != "boringfail" && m != "ca" && m != "tunnel" {
+			if m != "boringfail" && m != "ca" && m != "emudhra" && m != "tunnel" {
 				http.Error(w, "invalid mode", http.StatusBadRequest)
 				return
 			}
 			newMode = m
+		}
+		newEO := oldEO
+		if req.EmudhraOld != nil {
+			newEO = *req.EmudhraOld
 		}
 		newBQ := oldBQ
 		if req.BlockQuic != nil {
@@ -205,6 +214,7 @@ func (p *Proxy) apiHandler() http.Handler {
 
 		nftChanged := newTrans != oldTrans || newBQ != oldBQ || newC != oldC || newBC != oldBC
 		p.setMode(newMode)
+		p.setEmudhraOld(newEO)
 		p.setBlockQuic(newBQ)
 		p.setTransparent(newTrans)
 		p.setFilters(newC, newI, newB, newBC)
@@ -213,6 +223,7 @@ func (p *Proxy) apiHandler() http.Handler {
 			if newTrans {
 				if err := p.applyNft(); err != nil {
 					p.setMode(oldMode)
+					p.setEmudhraOld(oldEO)
 					p.setBlockQuic(oldBQ)
 					p.setTransparent(oldTrans)
 					p.setFilters(oldC, oldI, oldB, oldBC)
@@ -232,7 +243,7 @@ func (p *Proxy) apiHandler() http.Handler {
 		if req.Paused != nil {
 			p.store.SetPaused(*req.Paused)
 		}
-		persistConfigUCI(newMode, newBQ, newTrans, newC, newI, newB, newBC)
+		persistConfigUCI(newMode, newEO, newBQ, newTrans, newC, newI, newB, newBC)
 		writeJSON(w, p.status())
 	})
 	mux.HandleFunc("/api/ca.crt", func(w http.ResponseWriter, r *http.Request) {
@@ -268,9 +279,10 @@ func boolUCI(b bool) string {
 	return "0"
 }
 
-func persistConfigUCI(mode string, blockQuic, transparent bool, client, include, bypass, bypassCIDRs string) {
+func persistConfigUCI(mode string, emudhraOld, blockQuic, transparent bool, client, include, bypass, bypassCIDRs string) {
 	vals := map[string]string{
 		"mode":            mode,
+		"emudhra_old":     boolUCI(emudhraOld),
 		"block_quic":      boolUCI(blockQuic),
 		"transparent":     boolUCI(transparent),
 		"client_filter":   client,

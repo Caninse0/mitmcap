@@ -10,6 +10,7 @@ start_service() {
 	[ "$enabled" = "1" ] || return 0
 
 	config_get mode config mode boringfail
+	config_get_bool emudhra_old config emudhra_old 0
 	config_get proxy_port config proxy_port 18080
 	config_get https_port config https_port 18083
 	config_get explicit_port config explicit_port 18082
@@ -35,6 +36,7 @@ start_service() {
 		--https-listen "0.0.0.0:$https_port" \
 		--explicit-listen "0.0.0.0:$explicit_port" \
 		--mode "$mode" \
+		--emudhra-old="$emudhra_old" \
 		--ca-dir /etc/mitmcap \
 		--transparent="$transparent" \
 		--block-quic="$block_quic" \

@@ -82,21 +82,40 @@
               <input id="cfgTransparent" type="checkbox">
               <span><b>启用透明代理</b>（nftables 重定向；关闭时仅显式代理 / Web UI 可用）</span>
             </label>
+            <div id="transparentRequired" class="required-banner hidden">
+              <b>已启用透明代理，请检查以下字段：</b>
+              <ul>
+                <li><b>客户端白名单 client_filter</b> — <i>必填</i>，只允许白名单客户端被重定向</li>
+                <li><b>仅 MITM 域名 include_domains</b> — <i>强烈建议</i>，留空会拦截白名单客户端的全部 HTTPS</li>
+              </ul>
+            </div>
             <label class="field">
               <span>客户端白名单 client_filter（IP/CIDR，逗号分隔，透明模式必填）</span>
-              <input id="cfgClientFilter" class="text-input" type="text" placeholder="192.0.2.100/32">
+              <div class="input-wrap">
+                <input id="cfgClientFilter" class="text-input" type="text" placeholder="192.0.2.100/32">
+                <span class="field-alert hidden" title="内容不符合规则：需要合法的 IP 或 CIDR（逗号分隔）；透明模式不能为空">❗</span>
+              </div>
             </label>
             <label class="field">
               <span>仅 MITM 这些域名 include_domains（留空=全部）</span>
-              <input id="cfgIncludeDomains" class="text-input" type="text" placeholder="apple.com, example.com">
+              <div class="input-wrap">
+                <input id="cfgIncludeDomains" class="text-input" type="text" placeholder="apple.com, example.com">
+                <span class="field-alert hidden" title="内容不符合规则：需要合法的域名或通配域名（逗号分隔）">❗</span>
+              </div>
             </label>
             <label class="field">
               <span>永远隧道转发 bypass_domains（优先级高于 include）</span>
-              <input id="cfgBypassDomains" class="text-input" type="text" placeholder="api.example.com">
+              <div class="input-wrap">
+                <input id="cfgBypassDomains" class="text-input" type="text" placeholder="api.example.com">
+                <span class="field-alert hidden" title="内容不符合规则：需要合法的域名或通配域名（逗号分隔）">❗</span>
+              </div>
             </label>
             <label class="field">
               <span>按目标 IP/CIDR 绕过 bypass_cidrs（nftables 层）</span>
-              <input id="cfgBypassCidrs" class="text-input" type="text" placeholder="203.0.113.0/24">
+              <div class="input-wrap">
+                <input id="cfgBypassCidrs" class="text-input" type="text" placeholder="203.0.113.0/24">
+                <span class="field-alert hidden" title="内容不符合规则：需要合法的 IP 或 CIDR（逗号分隔）">❗</span>
+              </div>
             </label>
             <div class="hint">
               透明模式只重定向白名单客户端的 TCP 80/443；未命中 include_domains 或命中 bypass_domains 的连接会在 SNI 阶段直接隧道转发，不解密、不替换证书。
@@ -109,14 +128,18 @@
               <span>证书策略</span>
               <select id="cfgMode">
                 <option value="boringfail">boringfail — 畸形叶子 + 真实链（CVE-2026-114015）</option>
+                <option value="emudhra">eMudhra 证书模式（屏蔽 OCSP/CRL 查询）</option>
                 <option value="ca">ca — 本地 CA 签发（需客户端信任 CA）</option>
                 <option value="tunnel">tunnel — 仅隧道，不解密</option>
               </select>
             </label>
-            <div class="hint">
-              <b>boringfail</b>：对每个 HTTPS 主机发送「DER 有效期字段损坏的自签叶子 + 目标站真实证书链」。
-              存在 CVE-2026-114015 的 Apple 客户端会跳过损坏叶子、验证真实链并接受连接；普通客户端会拒绝证书（这是预期行为）。
+            <div id="emudhraExtras" class="mode-extras hidden">
+              <label class="check">
+                <input id="cfgEmudhraOld" type="checkbox">
+                <span>旧 OpenSSL 兼容：AAA 交叉签名排前（--emudhra-old）</span>
+              </label>
             </div>
+            <div id="modeHint" class="hint"></div>
           </div>
           <div class="card">
             <div class="card-title">QUIC / HTTP/3</div>
@@ -148,6 +171,8 @@
             Apple 的 <code>SecCertificateCreateWithBytes</code> 会拒绝有效期损坏的叶子证书，但 BoringSSL 的最小 SPKI 解析器接受它；
             旧版 <code>_boringssl_helper_copy_certificates_from_CRYPTO_BUFFERs</code> 跳过失败的第一张证书，让 <code>SecTrust</code> 把第二张真实证书当作叶子验证，
             于是代理无需让客户端信任自己的 CA 即可完成中间人握手。本包用 Go 独立实现了相同的证书链构造。
+            eMudhra 模式对应 mitmproxy PR #8500 / #8503 / #8516：使用已泄露的 <code>EM OV TLS CA - G3C</code>（P-384，d=4）中间 CA 私钥直接签发叶子，
+            并屏蔽 eMudhra / Sectigo 的 OCSP 与 CRL 撤销查询。
           </p>
         </div>
       </div>

@@ -7,7 +7,7 @@ import tarfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(ROOT, "build")
-VERSION = "1.0.0-1"
+VERSION = "1.1.0-1"
 
 
 def run(cmd, **kw):
@@ -104,7 +104,7 @@ Installed-Size: {len(binary)//1024}
 Maintainer: mitmcap
 Description: MITM capture proxy with CVE-2026-114015 malformed-leaf chain support
 """
-    write_ipk("mitmcap_1.0.0-1_aarch64_generic.ipk", control, [
+    write_ipk("mitmcap_1.1.0-1_aarch64_generic.ipk", control, [
         ("./postinst", postinst, 0o755),
     ], [
         ("./etc", None, 0o755),
@@ -128,7 +128,7 @@ Installed-Size: {(len(menu)+len(acl)+len(view))//1024 + 1}
 Maintainer: mitmcap
 Description: LuCI page for mitmcap capture proxy
 """
-    write_ipk("luci-app-mitmcap_1.0.0-1_all.ipk", luci_control, [
+    write_ipk("luci-app-mitmcap_1.1.0-1_all.ipk", luci_control, [
         ("./postinst", luci_postinst, 0o755),
     ], [
         ("./usr", None, 0o755),

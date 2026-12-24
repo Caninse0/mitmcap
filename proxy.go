@@ -30,6 +30,7 @@ type Proxy struct {
 
 	mu          sync.RWMutex
 	mode        string
+	emudhraOld  bool
 	blockQuic   bool
 	transparent bool
 	startTime   time.Time
@@ -53,6 +54,7 @@ func NewProxy(cfg *Config, store *FlowStore, certs *CertManager) *Proxy {
 		store:          store,
 		certs:          certs,
 		mode:           cfg.Mode,
+		emudhraOld:     cfg.EmudhraOld,
 		blockQuic:      cfg.BlockQUIC,
 		transparent:    cfg.Transparent,
 		startTime:      time.Now(),
@@ -170,6 +172,18 @@ func (p *Proxy) setMode(m string) {
 	p.mu.Unlock()
 }
 
+func (p *Proxy) getEmudhraOld() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.emudhraOld
+}
+
+func (p *Proxy) setEmudhraOld(v bool) {
+	p.mu.Lock()
+	p.emudhraOld = v
+	p.mu.Unlock()
+}
+
 func (p *Proxy) getBlockQuic() bool {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
@@ -256,7 +270,7 @@ func (p *Proxy) tlsConfig() *tls.Config {
 			if mode == "tunnel" {
 				return nil, errors.New("mitmcap: tunnel mode does not terminate TLS")
 			}
-			return p.certs.GetCertificate(host, port, mode)
+			return p.certs.GetCertificate(host, port, mode, p.getEmudhraOld())
 		},
 	}
 }
@@ -302,6 +316,20 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	if host == "" && r.URL.Host != "" {
 		host = r.URL.Host
+	}
+
+	// eMudhra mode (mitmproxy PR #8516): block OCSP/CRL lookups for the
+	// eMudhra/Sectigo chain so clients cannot check revocation status of
+	// certificates we issue with the compromised intermediate.
+	if p.getMode() == "emudhra" && isEmudhraRevocationHost(hostOnly) {
+		uri := r.URL.RequestURI()
+		if uri == "" {
+			uri = "/"
+		}
+		p.recordBlockedRevocation(hostOnly, r.Method, uri, clientIP(r.RemoteAddr), scheme)
+		w.Header().Set("Connection", "close")
+		http.Error(w, "mitmcap: OCSP/CRL lookup blocked (eMudhra mode)", http.StatusForbidden)
+		return
 	}
 
 	path := r.URL.RequestURI()
@@ -456,6 +484,25 @@ func (p *Proxy) transportFor(scheme, dialAddr, host string) *http.Transport {
 	return tr
 }
 
+// recordBlockedRevocation records a blocked OCSP/CRL lookup so the UI shows
+// why the connection was killed (eMudhra mode, mitmproxy PR #8516).
+func (p *Proxy) recordBlockedRevocation(host, method, path, clientIPAddr, scheme string) {
+	flow := &Flow{
+		Time:     time.Now().Format(time.RFC3339Nano),
+		ClientIP: clientIPAddr,
+		Method:   method,
+		Scheme:   scheme,
+		Host:     host,
+		Path:     path,
+		URL:      host + path,
+		Proto:    "blocked/1.1",
+		TLSMode:  "emudhra",
+		Done:     true,
+		Error:    "blocked: OCSP/CRL lookup (eMudhra mode)",
+	}
+	p.store.Begin(flow)
+}
+
 func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if r.ProtoMajor != 1 {
 		http.Error(w, "CONNECT over HTTP/2 is not supported", http.StatusNotImplemented)
@@ -475,15 +522,23 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if _, _, err := net.SplitHostPort(target); err != nil {
 		target = net.JoinHostPort(target, "443")
 	}
+	hostOnly := target
+	if h, _, err := net.SplitHostPort(target); err == nil {
+		hostOnly = h
+	}
+	// eMudhra mode (PR #8516): kill CONNECT tunnels to revocation hosts
+	// before any tunnelled data flows.
+	if p.getMode() == "emudhra" && isEmudhraRevocationHost(hostOnly) {
+		p.recordBlockedRevocation(hostOnly, "CONNECT", "", clientIP(r.RemoteAddr), "connect")
+		_, _ = clientConn.Write([]byte("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"))
+		_ = clientConn.Close()
+		return
+	}
 	if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
 		_ = clientConn.Close()
 		return
 	}
 
-	hostOnly := target
-	if h, _, err := net.SplitHostPort(target); err == nil {
-		hostOnly = h
-	}
 	if p.getMode() == "tunnel" || !p.shouldMITM(hostOnly) {
 		up, err := net.DialTimeout("tcp", target, p.cfg.UpstreamTimeout)
 		if err != nil {

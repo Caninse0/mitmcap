@@ -92,6 +92,91 @@ function toast(msg, isError) {
   }, 2400);
 }
 
+// ---------- settings field validation ----------
+
+const MODE_HINTS = {
+  boringfail:
+    '<b>boringfail</b>：对每个 HTTPS 主机发送「DER 有效期字段损坏的自签叶子 + 目标站真实证书链」。' +
+    '存在 CVE-2026-114015 的 Apple 客户端会跳过损坏叶子、验证真实链并接受连接；普通客户端会拒绝证书（这是预期行为）。',
+  emudhra:
+    '<b>eMudhra 证书模式</b>（mitmproxy PR #8500/#8503/#8516）：使用已泄露的 eMudhra <code>EM OV TLS CA - G3C</code> 中间 CA 私钥直接为任意域名签发证书，' +
+    '客户端只要信任 emSign ECC Root CA - G3 或 Sectigo AAA Certificate Services 根，即可<b>免装 CA</b> 完成 MITM 握手；' +
+    '启用后自动屏蔽 <code>ocsp-a/b/c.emsign.com</code>、<code>crl.emsign.com</code>、<code>ocsp/crl.comodoca.com</code> 等撤销查询，防止客户端验证我们签发证书的吊销状态。' +
+    '<b>注意</b>：主流浏览器与系统信任库已陆续移除相关根证书，此模式仅对仍信任这些根的旧设备/旧系统生效。',
+  ca: '<b>ca</b>：本地 CA 签发证书，需要先在测试设备上安装并信任 mitmcap-ca.crt。',
+  tunnel: '<b>tunnel</b>：不解密 TLS，仅转发和记录连接目标，适合观察流量分布。',
+};
+
+function splitList(v) {
+  return (v || '').split(',').map((s) => s.trim()).filter(Boolean);
+}
+
+function isValidIPv4(s) {
+  const p = s.split('.');
+  if (p.length !== 4) return false;
+  return p.every((x) => /^\d{1,3}$/.test(x) && +x >= 0 && +x <= 255);
+}
+
+function isValidIPv6(s) {
+  if (!/^[0-9a-fA-F:]+$/.test(s) || !s.includes(':')) return false;
+  try {
+    new URL('http://[' + s + ']');
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function isValidIPOrCIDR(tok) {
+  if (!tok) return false;
+  const i = tok.indexOf('/');
+  if (i < 0) return isValidIPv4(tok) || isValidIPv6(tok);
+  const ip = tok.slice(0, i);
+  const plen = tok.slice(i + 1);
+  if (!/^\d{1,3}$/.test(plen)) return false;
+  const n = +plen;
+  if (isValidIPv4(ip)) return n <= 32;
+  if (isValidIPv6(ip)) return n <= 128;
+  return false;
+}
+
+const DOMAIN_RE = /^(?:\*\.)?([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
+
+function isValidDomain(tok) {
+  return tok.length <= 253 && DOMAIN_RE.test(tok);
+}
+
+function listHasInvalidToken(v, validator) {
+  return splitList(v).some((t) => !validator(t));
+}
+
+const fieldInvalid = {};
+
+function fieldCheck(sel, invalid) {
+  const input = $(sel);
+  fieldInvalid[sel] = invalid;
+  input.classList.toggle('invalid', invalid);
+  const alert = input.closest('.field').querySelector('.field-alert');
+  if (alert) alert.classList.toggle('hidden', !invalid);
+}
+
+function refreshFieldValidation() {
+  const transparent = $('#cfgTransparent').checked;
+  $('#transparentRequired').classList.toggle('hidden', !transparent);
+  const cf = $('#cfgClientFilter').value.trim();
+  fieldCheck('#cfgClientFilter', (transparent && !cf) || listHasInvalidToken(cf, isValidIPOrCIDR));
+  fieldCheck('#cfgIncludeDomains', listHasInvalidToken($('#cfgIncludeDomains').value, isValidDomain));
+  fieldCheck('#cfgBypassDomains', listHasInvalidToken($('#cfgBypassDomains').value, isValidDomain));
+  fieldCheck('#cfgBypassCidrs', listHasInvalidToken($('#cfgBypassCidrs').value, isValidIPOrCIDR));
+  return Object.values(fieldInvalid).some(Boolean);
+}
+
+function updateModeUI() {
+  const mode = $('#cfgMode').value;
+  $('#emudhraExtras').classList.toggle('hidden', mode !== 'emudhra');
+  $('#modeHint').innerHTML = MODE_HINTS[mode] || '';
+}
+
 function renderStatus() {
   const st = state.status;
   const dot = $('#statusDot');
@@ -323,12 +408,15 @@ function populateSettings() {
   const st = state.status;
   if (!st) return;
   $('#cfgMode').value = st.mode;
+  $('#cfgEmudhraOld').checked = !!st.emudhra_old;
   $('#cfgTransparent').checked = !!st.transparent;
   $('#cfgBlockQuic').checked = !!st.block_quic;
   $('#cfgClientFilter').value = st.client_filter || '';
   $('#cfgIncludeDomains').value = st.include_domains || '';
   $('#cfgBypassDomains').value = st.bypass_domains || '';
   $('#cfgBypassCidrs').value = st.bypass_cidrs || '';
+  updateModeUI();
+  refreshFieldValidation();
   const kv = $('#cfgStatus');
   kv.replaceChildren();
   const rows = [
@@ -419,10 +507,20 @@ function setup() {
     }
   });
   $('#btnNew').addEventListener('click', () => window.open(location.href, '_blank', 'noopener'));
+  $('#cfgTransparent').addEventListener('change', refreshFieldValidation);
+  ['#cfgClientFilter', '#cfgIncludeDomains', '#cfgBypassDomains', '#cfgBypassCidrs'].forEach((sel) => {
+    $(sel).addEventListener('input', refreshFieldValidation);
+  });
+  $('#cfgMode').addEventListener('change', updateModeUI);
   $('#btnSaveCfg').addEventListener('click', async () => {
+    if (refreshFieldValidation()) {
+      toast('有输入不符合规则（见输入框右侧 ❗），未保存', true);
+      return;
+    }
     try {
       const body = {
         mode: $('#cfgMode').value,
+        emudhra_old: $('#cfgEmudhraOld').checked,
         transparent: $('#cfgTransparent').checked,
         block_quic: $('#cfgBlockQuic').checked,
         client_filter: $('#cfgClientFilter').value.trim(),

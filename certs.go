@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	_ "embed"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -19,6 +20,15 @@ import (
 	"sync"
 	"time"
 )
+
+// emudhraChainPEM is the compromised eMudhra bundle from mitmproxy
+// (certs.EMUDHRA_CHAIN_PEM, PR #8500 / #8503):
+// EM OV TLS CA - G3C private key (P-384, d=4) + emSign-issued intermediate
+// + emSign Root TLS CA - G3 cross-signed by emSign ECC Root CA - G3
+// + intermediate cross-signed by Sectigo AAA Certificate Services.
+//
+//go:embed emudhra_chain.pem
+var emudhraChainPEM []byte
 
 type chainEntry struct {
 	der     [][]byte
@@ -33,6 +43,10 @@ type CertManager struct {
 	caKey       *ecdsa.PrivateKey
 	caPEM       []byte
 	attackerKey *ecdsa.PrivateKey
+
+	// Compromised eMudhra intermediate (mitmproxy PR #8500/#8503).
+	emudhraKey   *ecdsa.PrivateKey
+	emudhraCerts []*x509.Certificate
 
 	mu         sync.Mutex
 	certCache  map[string]*tls.Certificate
@@ -57,15 +71,21 @@ func NewCertManager(cfg *Config) (*CertManager, error) {
 	if err != nil {
 		return nil, err
 	}
+	eKey, eCerts, err := loadEmudhraChain(emudhraChainPEM)
+	if err != nil {
+		return nil, fmt.Errorf("emudhra chain: %w", err)
+	}
 	return &CertManager{
-		cfg:         cfg,
-		caCert:      caCert,
-		caKey:       caKey,
-		caPEM:       caPEM,
-		attackerKey: attackerKey,
-		certCache:   make(map[string]*tls.Certificate),
-		chainCache:  make(map[string]chainEntry),
-		leafCache:   make(map[string]*malformedLeaf),
+		cfg:          cfg,
+		caCert:       caCert,
+		caKey:        caKey,
+		caPEM:        caPEM,
+		attackerKey:  attackerKey,
+		emudhraKey:   eKey,
+		emudhraCerts: eCerts,
+		certCache:    make(map[string]*tls.Certificate),
+		chainCache:   make(map[string]chainEntry),
+		leafCache:    make(map[string]*malformedLeaf),
 	}, nil
 }
 
@@ -160,7 +180,10 @@ func (cm *CertManager) CAPEM() []byte {
 }
 
 // GetCertificate returns a certificate chain for the client handshake.
-func (cm *CertManager) GetCertificate(host, port, mode string) (*tls.Certificate, error) {
+// For mode "emudhra", emudhraOld reorders the intermediates so that the
+// Sectigo AAA cross-sign comes first (mitmproxy --emudhra-old behaviour,
+// needed by older OpenSSL trust stores that do not backtrack).
+func (cm *CertManager) GetCertificate(host, port, mode string, emudhraOld bool) (*tls.Certificate, error) {
 	host = normalizeHost(host)
 	if host == "" {
 		return nil, errors.New("empty host")
@@ -169,6 +192,9 @@ func (cm *CertManager) GetCertificate(host, port, mode string) (*tls.Certificate
 		port = "443"
 	}
 	key := mode + "|" + host + "|" + port
+	if mode == "emudhra" && emudhraOld {
+		key += "|aaa"
+	}
 	cm.mu.Lock()
 	if c, ok := cm.certCache[key]; ok {
 		cm.mu.Unlock()
@@ -201,6 +227,8 @@ func (cm *CertManager) GetCertificate(host, port, mode string) (*tls.Certificate
 		return c, nil
 	case "ca":
 		return cm.buildCALeaf(host, key)
+	case "emudhra":
+		return cm.buildEmudhraLeaf(host, key, emudhraOld)
 	default:
 		return nil, fmt.Errorf("unsupported interception mode %q", mode)
 	}
@@ -251,6 +279,76 @@ func (cm *CertManager) buildCALeaf(host, cacheKey string) (*tls.Certificate, err
 	}
 	c := &tls.Certificate{
 		Certificate: [][]byte{der, cm.caCert.Raw},
+		PrivateKey:  key,
+		Leaf:        leaf,
+	}
+	cm.mu.Lock()
+	cm.certCache[cacheKey] = c
+	cm.mu.Unlock()
+	return c, nil
+}
+
+// buildEmudhraLeaf signs a leaf certificate for host with the compromised
+// eMudhra intermediate key (mitmproxy PR #8500). The served chain is
+// [leaf, intermediate...] with all three bundled intermediates so that
+// path-building stacks can use emSign ECC Root CA - G3, emSign Root TLS CA - G3
+// or Sectigo AAA Certificate Services as trust anchor. With aaaFirst the AAA
+// cross-sign is moved to the front for older OpenSSL trust stores (PR #8503).
+func (cm *CertManager) buildEmudhraLeaf(host, cacheKey string, aaaFirst bool) (*tls.Certificate, error) {
+	cm.mu.Lock()
+	if c, ok := cm.certCache[cacheKey]; ok {
+		cm.mu.Unlock()
+		return c, nil
+	}
+	cm.mu.Unlock()
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	cn := host
+	if len(cn) > 64 {
+		cn = cn[:64]
+	}
+	issuer := cm.emudhraCerts[0]
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: cn, Organization: []string{"eMudhra Inc"}},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.AddDate(1, 0, 0),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		tmpl.IPAddresses = []net.IP{ip}
+	} else {
+		tmpl.DNSNames = []string{host}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, issuer, &key.PublicKey, cm.emudhraKey)
+	if err != nil {
+		return nil, err
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, err
+	}
+	g3c := cm.emudhraCerts[0]
+	rootCross := cm.emudhraCerts[1]
+	g3cAAA := cm.emudhraCerts[2]
+	chain := [][]byte{der}
+	if aaaFirst {
+		chain = append(chain, g3cAAA.Raw, g3c.Raw, rootCross.Raw)
+	} else {
+		chain = append(chain, g3c.Raw, rootCross.Raw, g3cAAA.Raw)
+	}
+	c := &tls.Certificate{
+		Certificate: chain,
 		PrivateKey:  key,
 		Leaf:        leaf,
 	}

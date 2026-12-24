@@ -193,6 +193,14 @@ func (l *peekListener) handle(c net.Conn) {
 		_ = pc.Close()
 		return
 	}
+	// eMudhra mode (mitmproxy PR #8516): kill TLS connections to OCSP/CRL
+	// hosts so clients cannot validate the certificates we issue with the
+	// compromised eMudhra intermediate.
+	if isTLS && sni != "" && l.p.getMode() == "emudhra" && isEmudhraRevocationHost(sni) {
+		l.p.recordBlockedRevocation(sni, "TLS", "", clientIP(c.RemoteAddr().String()), "https")
+		_ = pc.Close()
+		return
+	}
 	if !isTLS || !l.p.shouldMITM(sni) {
 		l.p.tunnelWithPrefix(pc, sni, data)
 		return

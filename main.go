@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const version = "1.0.0"
+const version = "1.1.0"
 
 type Config struct {
 	APIListen       string
@@ -18,6 +18,7 @@ type Config struct {
 	HTTPSListen     string
 	ExplicitListen  string
 	Mode            string
+	EmudhraOld      bool
 	CADir           string
 	Transparent     bool
 	BlockQUIC       bool
@@ -37,7 +38,8 @@ func main() {
 	flag.StringVar(&cfg.HTTPListen, "http-listen", "0.0.0.0:18080", "transparent HTTP listen address")
 	flag.StringVar(&cfg.HTTPSListen, "https-listen", "0.0.0.0:18083", "transparent HTTPS listen address")
 	flag.StringVar(&cfg.ExplicitListen, "explicit-listen", "0.0.0.0:18082", "explicit HTTP proxy listen address")
-	flag.StringVar(&cfg.Mode, "mode", "boringfail", "interception mode: boringfail, ca, tunnel")
+	flag.StringVar(&cfg.Mode, "mode", "boringfail", "interception mode: boringfail, ca, emudhra, tunnel")
+	flag.BoolVar(&cfg.EmudhraOld, "emudhra-old", false, "eMudhra mode: put the Sectigo AAA cross-sign first (old OpenSSL trust stores)")
 	flag.StringVar(&cfg.CADir, "ca-dir", "/etc/mitmcap", "directory for CA and runtime data")
 	flag.BoolVar(&cfg.Transparent, "transparent", false, "install nftables transparent redirect rules")
 	flag.BoolVar(&cfg.BlockQUIC, "block-quic", true, "reject LAN UDP/443 to force HTTP/3 fallback to TCP")
@@ -56,8 +58,8 @@ func main() {
 		fmt.Println("mitmcap", version)
 		return
 	}
-	if cfg.Mode != "boringfail" && cfg.Mode != "ca" && cfg.Mode != "tunnel" {
-		log.Fatalf("invalid --mode %q (want boringfail, ca or tunnel)", cfg.Mode)
+	if cfg.Mode != "boringfail" && cfg.Mode != "ca" && cfg.Mode != "emudhra" && cfg.Mode != "tunnel" {
+		log.Fatalf("invalid --mode %q (want boringfail, ca, emudhra or tunnel)", cfg.Mode)
 	}
 
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)

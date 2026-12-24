@@ -41,6 +41,22 @@ PR 在 mitmproxy 中新增 `--boringfail` 选项；本包用 Go 独立实现了�
 [malformed attacker leaf] + [genuine public certificate chain of the target]
 ```
 
+`emudhra` 模式（mitmproxy PR [#8500](https://github.com/mitmproxy/mitmproxy/pull/8500) / [#8503](https://github.com/mitmproxy/mitmproxy/pull/8503) / [#8516](https://github.com/mitmproxy/mitmproxy/pull/8516)）使用已泄露的 eMudhra 中间 CA 私钥签发叶子证书：
+
+```text
+[leaf signed with compromised EM OV TLS CA - G3C key]
+  + [EM OV TLS CA - G3C (emSign Root TLS CA - G3 issued)]
+  + [emSign Root TLS CA - G3 (cross-signed by emSign ECC Root CA - G3)]
+  + [EM OV TLS CA - G3C (cross-signed by Sectigo AAA Certificate Services)]
+```
+
+- eMudhra 于 2026 年披露 `EM OV TLS CA - G3C`（P-384，标量 d=4）等中间 CA 私钥可被还原，主流工具（含 mitmproxy）已将可用的交叉签名链公开内嵌；
+- 只要客户端信任 emSign ECC Root CA - G3、emSign Root TLS CA - G3 或 Sectigo AAA Certificate Services 任一根证书，即可**无需安装 mitmcap CA** 完成中间人握手；
+- `emudhra_old=1` 把 Sectigo AAA 交叉签名移到链首（对应 mitmproxy `--emudhra-old`），兼容不回溯路径的老 OpenSSL 信任库；
+- 启用 `emudhra` 时自动**屏蔽 OCSP/CRL 查询**（`ocsp-a/b/c.emsign.com`、`crl.emsign.com`、`ocsp.comodoca.com`、`crl.comodoca.com`），防止客户端对我们签发的证书发起撤销校验；HTTP、CONNECT 与 TLS SNI 三层均拦截；
+- 主流浏览器与系统信任库已陆续移除上述根证书，该模式主要对旧设备/旧系统生效。
+- 参考：<https://emudhra.we-have-a-problem.com/>
+
 - 第 0 张是自签 EC 证书，其 DER 中 validity 的两个时间字段被替换为 `X`（`corrupt_validity_times`）；
 - 它由进程内的 attacker EC 私钥签名，TLS 握手也使用同一私钥；
 - Apple 的 `SecCertificateCreateWithBytes` 拒绝这张叶子，但 BoringSSL 的最小 SPKI 解析器接受它；
@@ -55,7 +71,7 @@ PR 在 mitmproxy 中新增 `--boringfail` 选项；本包用 Go 独立实现了�
   - 透明 HTTP/HTTPS 代理（nftables REDIRECT + `SO_ORIGINAL_DST`）
   - 显式 HTTP 代理（支持 CONNECT MITM）
   - HTTP/1.1 与 HTTP/2
-  - `boringfail` / `ca` / `tunnel` 三种模式
+- `boringfail` / `ca` / `emudhra` / `tunnel` 四种模式
   - SNI 预读：只对 `include_domains` 中的域名做 MITM，其余连接原样隧道转发
   - 非 TLS 的 443 流量自动透传，不会误当 TLS 握手
   - 内存中的 flow 环形缓冲（默认 500 条）与 JSON API
@@ -91,7 +107,8 @@ UI 的“设置”页目前支持 `mode`、`transparent`、`block_quic`、`clien
 | 参数（UCI） | 默认值 | UI 位置 | 说明 |
 |---|---|---|---|
 | `enabled` | `0` | 不在面板内；用 LuCI 系统 → 启动项，或 `/etc/init.d/mitmcap enable/start` | 是否允许 init 启动服务；默认关闭，避免影响网络 |
-| `mode` | `boringfail` | 设置 → 拦截模式 → 证书策略 | `boringfail`：畸形叶 + 真实链（CVE-2026-114015）；`ca`：本地 CA 签发，需客户端信任 CA；`tunnel`：只做隧道，不解密 |
+| `mode` | `boringfail` | 设置 → 拦截模式 → 证书策略 | `boringfail`：畸形叶 + 真实链（CVE-2026-114015）；`emudhra`：eMudhra 泄露中间 CA 签发（屏蔽 OCSP/CRL 查询，PR #8500/#8516）；`ca`：本地 CA 签发，需客户端信任 CA；`tunnel`：只做隧道，不解密 |
+| `emudhra_old` | `0` | 设置 → 拦截模式（eMudhra 时显示） | `1` = Sectigo AAA 交叉签名排前（mitmproxy `--emudhra-old`），兼容老 OpenSSL 信任库 |
 | `transparent` | `0` | 设置 → 拦截范围 → 启用透明代理 | 开启后立即安装 `inet mitmcap` nft 表，把白名单客户端的 TCP 80/443 重定向到本机；关闭立即删除 nft 表。**开启时必须先有 `client_filter`** |
 | `block_quic` | `0` | 设置 → QUIC / HTTP/3 | 仅 `transparent=1` 时生效；拒绝白名单客户端的 UDP/443，强制客户端回落到 TCP HTTPS；默认关闭，避免影响依赖 QUIC 的 API 网关 |
 | `client_filter` | 空 | 设置 → 拦截范围 → 客户端白名单 | 允许被透明代理的客户端 IP/CIDR，逗号分隔；透明模式必填，未填时 init 拒绝启动、API 返回 400 |
@@ -145,7 +162,7 @@ config mitmcap 'config'
 请先按文末“构建与安装”自行编译生成 `.ipk`，再把两个安装包上传到路由器执行安装：
 
 ```sh
-opkg install mitmcap_1.0.0-1_aarch64_generic.ipk luci-app-mitmcap_1.0.0-1_all.ipk
+opkg install mitmcap_1.1.0-1_aarch64_generic.ipk luci-app-mitmcap_1.1.0-1_all.ipk
 ```
 
 ### 启动 UI / 显式代理（不影响网络）
@@ -241,12 +258,12 @@ uci commit mitmcap
 cd /path/to/mitmcap
 python3 scripts/build_ipk.py
 # 产物：
-# build/mitmcap_1.0.0-1_aarch64_generic.ipk
-# build/luci-app-mitmcap_1.0.0-1_all.ipk
+# build/mitmcap_1.1.0-1_aarch64_generic.ipk
+# build/luci-app-mitmcap_1.1.0-1_all.ipk
 ```
 
 ```sh
-opkg install mitmcap_1.0.0-1_aarch64_generic.ipk luci-app-mitmcap_1.0.0-1_all.ipk
+opkg install mitmcap_1.1.0-1_aarch64_generic.ipk luci-app-mitmcap_1.1.0-1_all.ipk
 ```
 
 编译产物位于 `build/`（已在 `.gitignore` 中忽略，不进入 git 仓库）。

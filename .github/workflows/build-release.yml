@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag (e.g. v1.1.0). Existing release assets with same names are replaced.'
-        required: true
-        default: 'v1.1.0'
+        description: 'Release tag (e.g. v1.1.2). Leave empty to auto-derive next patch version from latest v* tag/release.'
+        required: false
+        default: ''
         type: string
       upload_release:
         description: 'Upload .ipk assets to the GitHub Release (uncheck to only build artifacts)'
@@ -39,13 +39,31 @@ jobs:
 
       - name: Determine release tag and package version
         id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag_name }}"
+            TAG="$(echo '${{ inputs.tag_name }}' | xargs)"
+            if [ -z "$TAG" ]; then
+              # Auto-derive: newest v* tag (or latest release tag), then bump patch +1.
+              LATEST_TAG="$(gh api "repos/${GITHUB_REPOSITORY}/tags?per_page=100" --jq '.[].name' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+              if [ -z "$LATEST_TAG" ]; then
+                LATEST_TAG="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name' 2>/dev/null || true)"
+              fi
+              if [ -z "$LATEST_TAG" ]; then
+                echo "No existing v* tag found; starting at v1.0.0" >&2
+                TAG="v1.0.0"
+              else
+                MAJOR="$(echo "$LATEST_TAG" | sed -E 's/^v([0-9]+)\..*/\1/')"
+                MINOR="$(echo "$LATEST_TAG" | sed -E 's/^v[0-9]+\.([0-9]+)\..*/\1/')"
+                PATCH="$(echo "$LATEST_TAG" | sed -E 's/^v[0-9]+\.[0-9]+\.([0-9]+)$/\1/')"
+                TAG="v${MAJOR}.${MINOR}.$((PATCH + 1))"
+              fi
+              echo "Auto-derived next version from latest tag: $TAG"
+            fi
           else
             TAG="${GITHUB_REF#refs/tags/}"
           fi
-          TAG="$(echo "$TAG" | xargs)"
           if ! echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)?$'; then
             echo "Invalid tag_name '$TAG' (expected e.g. v1.1.0)" >&2
             exit 1

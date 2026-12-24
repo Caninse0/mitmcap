@@ -300,7 +300,7 @@ opkg install mitmcap_1.1.0-1_aarch64_generic.ipk luci-app-mitmcap_1.1.0-1_all.ip
 仓库内置 `.github/workflows/build-release.yml`：
 
 1. 在 GitHub 仓库页面进入 **Actions → Build OpenWrt packages & Release → Run workflow**；
-2. 填写 `tag_name`（例如 `v1.1.0`），确认 `upload_release` 勾选；
+2. `tag_name` 可留空：留空时会自动读取仓库最新的 `v*` tag 并把修订号 +1（例如当前最新 `v1.1.0` → 自动发布 `v1.1.1`）；也可以手填指定版本（如 `v1.2.0`）。确认 `upload_release` 勾选；
 3. 工作流会自动：校验版本格式 → 将 tag 中的版本号同步写入 `main.go` 与 `scripts/build_ipk.py` → `go vet` + `go test` → 交叉编译全部 7 个架构 `.ipk` 与 `luci-app-mitmcap` → 生成 `sha256sums.txt` 与全量 zip 包 → 在对应 Release（不存在则创建）上传/覆盖同名附件；
 4. 推送 `v*` 格式的 tag（如 `git tag v1.1.1 && git push origin v1.1.1`）也会自动触发同样的构建和 Release 上传。
 

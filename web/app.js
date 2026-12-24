@@ -321,9 +321,16 @@ function renderDetail() {
   }
 }
 
-function populateSettings() {
+function isEditingSettings() {
+  const active = document.activeElement;
+  if (!active || state.tab !== 'settings') return false;
+  return !!(active.id && active.id.startsWith('cfg'));
+}
+
+function populateSettings(force) {
   const st = state.status;
   if (!st) return;
+  if (!force && isEditingSettings()) return;
   $('#cfgMode').value = st.mode;
   $('#cfgTransparent').checked = !!st.transparent;
   $('#cfgBlockQuic').checked = !!st.block_quic;
@@ -334,31 +341,28 @@ function populateSettings() {
   $('#cfgRecordMode').value = st.record_mode || 'smart';
   $('#cfgIncludeRules').value = st.include_rules || '';
   $('#cfgExcludeRules').value = st.exclude_rules || '';
+  renderStatusCard(st);
+}
+
+function renderStatusCard(st) {
   const kv = $('#cfgStatus');
+  if (!kv) return;
   kv.replaceChildren();
   const rows = [
-    ['状态', st.paused ? '已暂停' : '抓包中'],
-    ['模式', st.mode],
-    ['透明代理', st.transparent ? '开启' : '关闭'],
-    ['客户端筛选', st.client_filter || '全部'],
+    ['运行状态', st.paused ? '已暂停记录' : '抓包中'],
+    ['拦截模式', st.mode],
+    ['透明代理 / nft 表', (st.transparent ? '开启' : '关闭') + ' / ' + (st.nft_present ? '已安装' : '未安装')],
+    ['客户端白名单', st.client_filter || '全部'],
     ['仅 MITM 域名', st.include_domains || '全部'],
-    ['绕过域名', st.bypass_domains || '无'],
-    ['绕过 CIDR', st.bypass_cidrs || '无'],
-    ['HTTP / HTTPS 端口', `${portOf(st.http_listen)} / ${portOf(st.https_listen)}`],
-    ['显式代理端口', portOf(st.explicit_listen)],
-    ['API 端口', portOf(st.api_listen)],
-    ['已连接设备', String(st.clients)],
-    ['记录数', `${st.flows} / ${st.max_flows}`],
+    ['绕过域名 / CIDR', (st.bypass_domains || '无') + ' / ' + (st.bypass_cidrs || '无')],
     ['记录过滤模式', st.record_mode || 'smart'],
-    ['被过滤未记录请求', String(st.filtered_total || 0)],
-    ['nft 表已安装', st.nft_present ? '是' : '否'],
-    ['MITM 活跃连接 / 上限', `${st.mitm_active_conns || 0} / ${st.max_mitm_conns || 0}`],
-    ['SNI 预读次数', String(st.tls_peek_total || 0)],
-    ['累计解密连接 / 透传隧道', `${st.tls_term_total || 0} / ${st.tunnel_conns || 0}`],
-    ['ECH 自动透传 / 过载透传', `${st.ech_bypass || 0} / ${st.overload_bypass || 0}`],
-    ['隧道拨号失败累计', String(st.tunnel_dial_fail || 0)],
-    ['内存', `${st.memory_mb} MB`],
-    ['运行时长', formatDuration(st.uptime_sec * 1000)],
+    ['记录数', `${st.flows} / ${st.max_flows}（已滤 ${st.filtered_total || 0}）`],
+    ['MITM 连接 / 上限', `${st.mitm_active_conns || 0} / ${st.max_mitm_conns || 0}`],
+    ['累计解密 / 透传', `${st.tls_term_total || 0} / ${st.tunnel_conns || 0}`],
+    ['ECH 透传 / 过载透传', `${st.ech_bypass || 0} / ${st.overload_bypass || 0}`],
+    ['监听端口', `HTTP ${portOf(st.http_listen)} · HTTPS ${portOf(st.https_listen)} · 显式 ${portOf(st.explicit_listen)} · API ${portOf(st.api_listen)}`],
+    ['客户端数 / 内存', `${st.clients} / ${st.memory_mb} MB`],
+    ['运行时长 / 版本', `${formatDuration(st.uptime_sec * 1000)} · v${st.version || ''}`],
   ];
   for (const [k, v] of rows) {
     kv.append(el('div', { class: 'k', text: k }), el('div', { class: 'v', text: v }));
@@ -376,6 +380,15 @@ async function refresh() {
       state.detail = null;
     }
     renderStatus();
+    if (state.tab === 'settings') {
+      renderStatusCard(st);
+      if (!state.settingsInitialized) {
+        populateSettings(true);
+        state.settingsInitialized = true;
+      }
+    } else {
+      state.settingsInitialized = false;
+    }
     renderFlows();
     if (state.detail && state.selectedId && state.detail.id === state.selectedId) {
       const sum = state.flows.find((f) => f.id === state.selectedId);
@@ -392,15 +405,23 @@ async function refresh() {
 }
 
 function setup() {
+  const switchTab = (t) => {
+    state.tab = t;
+    document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === t));
+    $('#captureView').classList.toggle('active', t === 'capture');
+    $('#settingsView').classList.toggle('active', t === 'settings');
+    if (t === 'settings') populateSettings();
+  };
   document.querySelectorAll('.tab').forEach((btn) => {
     btn.addEventListener('click', () => {
       const t = btn.dataset.tab;
-      state.tab = t;
-      document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === t));
-      $('#captureView').classList.toggle('active', t === 'capture');
-      $('#settingsView').classList.toggle('active', t === 'settings');
-      if (t === 'settings') populateSettings();
+      switchTab(t);
+      if (history.replaceState) history.replaceState(null, '', t === 'settings' ? '#settings' : '#capture');
     });
+  });
+  if (location.hash === '#settings') switchTab('settings');
+  window.addEventListener('hashchange', () => {
+    switchTab(location.hash === '#settings' ? 'settings' : 'capture');
   });
   document.querySelectorAll('.detail-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -449,7 +470,7 @@ function setup() {
       await api('/api/config', { method: 'POST', body });
       toast('设置已保存');
       await refresh();
-      populateSettings();
+      populateSettings(true);
     } catch (e) {
       toast('保存失败: ' + e.message, true);
     }

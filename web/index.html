@@ -84,19 +84,19 @@
             </label>
             <label class="field">
               <span>客户端白名单 client_filter（IP/CIDR，逗号分隔，透明模式必填）</span>
-              <input id="cfgClientFilter" class="text-input" type="text" placeholder="192.0.2.100/32">
+              <input id="cfgClientFilter" class="text-input" type="text" placeholder="例：192.0.2.100/32（未填写）">
             </label>
             <label class="field">
               <span>仅 MITM 这些域名 include_domains（留空=全部）</span>
-              <input id="cfgIncludeDomains" class="text-input" type="text" placeholder="apple.com, example.com">
+              <input id="cfgIncludeDomains" class="text-input" type="text" placeholder="例：apple.com, example.com（留空=全部）">
             </label>
             <label class="field">
               <span>永远隧道转发 bypass_domains（优先级高于 include）</span>
-              <input id="cfgBypassDomains" class="text-input" type="text" placeholder="api.example.com">
+              <input id="cfgBypassDomains" class="text-input" type="text" placeholder="例：api.example.com（可选）">
             </label>
             <label class="field">
               <span>按目标 IP/CIDR 绕过 bypass_cidrs（nftables 层）</span>
-              <input id="cfgBypassCidrs" class="text-input" type="text" placeholder="203.0.113.0/24">
+              <input id="cfgBypassCidrs" class="text-input" type="text" placeholder="例：203.0.113.0/24（可选）">
             </label>
             <label class="field">
               <span>记录过滤模式 record_mode（只过滤内存记录，不影响流量转发）</span>
@@ -108,11 +108,11 @@
             </label>
             <label class="field">
               <span>包含规则 include_rules（分号或换行分隔；可带方法，如 POST api.example.com/v1/*）</span>
-              <textarea id="cfgIncludeRules" class="text-input" rows="2" placeholder="example.com"></textarea>
+              <textarea id="cfgIncludeRules" class="text-input" rows="2" placeholder="例：POST api.example.com/v1/*（可选）"></textarea>
             </label>
             <label class="field">
               <span>排除规则 exclude_rules（优先级最高）</span>
-              <textarea id="cfgExcludeRules" class="text-input" rows="2" placeholder="GET *.css; GET *.png"></textarea>
+              <textarea id="cfgExcludeRules" class="text-input" rows="2" placeholder="例：GET *.map（可选）"></textarea>
             </label>
             <div class="hint">
               透明模式只重定向白名单客户端的 TCP 80/443；未命中 include_domains 或命中 bypass_domains 的连接会在 SNI 阶段直接隧道转发，不解密、不替换证书。
@@ -120,38 +120,35 @@
             </div>
           </div>
           <div class="card">
+            <div class="card-title">当前状态</div>
+            <div id="cfgStatus" class="kv status-kv"></div>
+          </div>
+        </div>
+        <div class="settings-subgrid">
+          <div class="card compact-card">
             <div class="card-title">拦截模式</div>
             <label class="field">
               <span>证书策略</span>
               <select id="cfgMode">
-                <option value="boringfail">boringfail — 畸形叶子 + 真实链（CVE-2026-114015）</option>
-                <option value="ca">ca — 本地 CA 签发（需客户端信任 CA）</option>
-                <option value="tunnel">tunnel — 仅隧道，不解密</option>
+                <option value="boringfail">boringfail（畸形叶 + 真实链）</option>
+                <option value="ca">ca（本地 CA 签发）</option>
+                <option value="tunnel">tunnel（仅隧道透传）</option>
               </select>
             </label>
-            <div class="hint">
-              <b>boringfail</b>：对每个 HTTPS 主机发送「DER 有效期字段损坏的自签叶子 + 目标站真实证书链」。
-              存在 CVE-2026-114015 的 Apple 客户端会跳过损坏叶子、验证真实链并接受连接；普通客户端会拒绝证书（这是预期行为）。
-            </div>
+            <div class="hint">boringfail 供受 CVE-2026-114015 影响的 Apple 客户端免 CA 解密；普通客户端请选 ca 并信任右侧 CA。</div>
           </div>
-          <div class="card">
+          <div class="card compact-card">
             <div class="card-title">QUIC / HTTP/3</div>
             <label class="check">
               <input id="cfgBlockQuic" type="checkbox">
-              <span>拒绝 LAN 的 UDP/443，强制客户端回落到 TCP HTTPS</span>
+              <span>拒绝白名单客户端的 UDP/443，强制回落到 TCP HTTPS</span>
             </label>
-            <div class="hint">
-              当前实现只解密 TCP 上的 TLS。阻断 UDP/443 后，浏览器和 App 会通过 Alt-Svc 回落到 TCP，从而被本代理捕获；如果需要直接解析 QUIC，需要另外的 QUIC/HTTP/3 终结器。
-            </div>
+            <div class="hint">仅在透明代理开启时生效。默认关闭，避免影响依赖 QUIC 的应用；开启后客户端通过 Alt-Svc 回落 TCP 被抓包。</div>
           </div>
-          <div class="card">
+          <div class="card compact-card ca-card">
             <div class="card-title">本地 CA</div>
-            <p class="card-text">仅在 <code>ca</code> 模式下需要客户端信任。下载后导入测试设备的受信任根证书。</p>
-            <a class="btn" href="/api/ca.crt" download="mitmcap-ca.crt">下载 mitmcap-ca.crt</a>
-          </div>
-          <div class="card">
-            <div class="card-title">当前状态</div>
-            <div id="cfgStatus" class="kv"></div>
+            <p class="card-text">仅在 <code>ca</code> 模式下需要客户端信任，下载后导入测试设备的受信任根证书。</p>
+            <div class="ca-action"><a class="btn" href="/api/ca.crt" download="mitmcap-ca.crt">下载 mitmcap-ca.crt</a></div>
           </div>
         </div>
         <div class="settings-actions">

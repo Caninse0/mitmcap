@@ -75,12 +75,10 @@ PR 在 mitmproxy 中新增 `--boringfail` 选项；本包用 Go 独立实现了�
   - Response/Request 显示 Header 表格和正文（JSON 自动格式化）；
   - Connection 显示 Client IP、Protocol、SNI、TLS 模式、`malformed leaf`、证书 Subject/Issuer、链长度；
   - 底部状态栏：透明代理地址、显式代理端口、模式、客户端/flow 数、API 端口、版本。
-- **设置页**：
-  - 拦截范围（防误伤）：启用透明代理、`client_filter`、`include_domains`、`bypass_domains`、`bypass_cidrs`；
-  - 拦截模式：`boringfail` / `ca` / `tunnel`；
-  - QUIC / HTTP/3：`block_quic` 开关；
-  - 本地 CA 下载；
-  - 当前状态与原理摘要（CVE-2026-114015）。
+- **设置页**（支持 `http://<路由器IP>:18081/#settings` 直达）：
+  - 上方左右并排：「拦截范围（防误伤）」（透明开关、`client_filter`、`include_domains`、`bypass_domains`、`bypass_cidrs`、`record_mode`/`include_rules`/`exclude_rules`）与「当前状态」（实时运行状态、模式、nft、连接/过滤/透传计数、端口、内存与版本）；
+  - 下方三列紧凑卡片：「拦截模式」（`boringfail` / `ca` / `tunnel`）、「QUIC / HTTP/3」（`block_quic` 开关）、「本地 CA」（下载）；
+  - 底部：保存设置按钮与原理摘要（CVE-2026-114015）。
 - **LuCI 入口**：服务 → MITM 抓包（内嵌 iframe）。如果 LuCI 使用 HTTPS，浏览器会阻止加载 HTTP 面板，请直接访问 `http://<路由器IP>:18081/`。
 - 修改设置后需点击“保存设置”；设置会写入 `/etc/config/mitmcap`，其中 `transparent` 会立即安装/删除 nftables 表。
 

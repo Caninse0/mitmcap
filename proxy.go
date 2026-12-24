@@ -412,7 +412,7 @@ func (p *Proxy) proxyRequest(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.TLS != nil {
 		flow.MalformedLeaf = mode == "boringfail"
-		subj, iss, n := p.certs.ChainInfo(hostOnly, portOf(dialAddr, scheme))
+		subj, iss, n := p.certs.ChainInfo(hostOnly, portOf(dialAddr, scheme), dialAddr)
 		flow.CertSubject, flow.CertIssuer, flow.ChainLen = subj, iss, n
 	}
 	flowID, recording := p.store.Begin(flow)
@@ -665,6 +665,8 @@ func connMeta(c net.Conn) (orig, target string) {
 		return connMeta(x.Conn)
 	case *metaConn:
 		return "", x.target
+	case *semReleaseConn:
+		return connMeta(x.Conn)
 	}
 	return "", ""
 }

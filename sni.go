@@ -238,6 +238,23 @@ func (l *peekListener) handle(c net.Conn) {
 		l.p.tunnelWithPrefix(pc, info.SNI, data)
 		return
 	}
+	if l.p.getMode() == "boringfail" {
+		port := "443"
+		dialTarget := ""
+		if pc.origDst != "" {
+			if h, pt, err := net.SplitHostPort(pc.origDst); err == nil {
+				if pt != "" {
+					port = pt
+				}
+				dialTarget = net.JoinHostPort(h, pt)
+			}
+		}
+		if err := l.p.certs.PrefetchChain(info.SNI, port, dialTarget); err != nil {
+			logRate("chain-prefetch|"+info.SNI, "boringfail: chain fetch for %s failed (%v); tunneling instead", info.SNI, err)
+			l.p.tunnelWithPrefix(pc, info.SNI, data)
+			return
+		}
+	}
 	if !l.p.tryAcquireMITM() {
 		l.p.stats.overloadBypass.Inc()
 		logRate("mitm-overload", "MITM concurrency limit (%d) reached; bypassing via tunnel", l.p.cfg.MaxMITMConns)

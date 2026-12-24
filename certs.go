@@ -39,6 +39,15 @@ type CertManager struct {
 	leafCache  map[string]leafCacheEntry
 	stopped    chan struct{}
 	stopOnce   sync.Once
+
+	inflightMu sync.Mutex
+	inflight   map[string]*chainCall
+}
+
+type chainCall struct {
+	done  chan struct{}
+	entry chainEntry
+	err   error
 }
 
 type certCacheEntry struct {
@@ -79,6 +88,7 @@ func NewCertManager(cfg *Config) (*CertManager, error) {
 		chainCache:  make(map[string]chainEntry),
 		leafCache:   make(map[string]leafCacheEntry),
 		stopped:     make(chan struct{}),
+		inflight:    make(map[string]*chainCall),
 	}
 	cm.startJanitor()
 	return cm, nil
@@ -385,6 +395,11 @@ func (cm *CertManager) malformedLeafFor(host string) (*malformedLeaf, error) {
 	return ml, nil
 }
 
+func (cm *CertManager) PrefetchChain(host, port, dialTarget string) error {
+	_, err := cm.getChain(host, port, dialTarget)
+	return err
+}
+
 func (cm *CertManager) getChain(host, port, dialTarget string) (chainEntry, error) {
 	key := host + "|" + port + "|" + dialTarget
 	cm.mu.Lock()
@@ -394,6 +409,29 @@ func (cm *CertManager) getChain(host, port, dialTarget string) (chainEntry, erro
 	}
 	cm.mu.Unlock()
 
+	// Coalesce concurrent first-time fetches for the same host/port/dialTarget.
+	cm.inflightMu.Lock()
+	if call, ok := cm.inflight[key]; ok {
+		cm.inflightMu.Unlock()
+		<-call.done
+		return call.entry, call.err
+	}
+	call := &chainCall{done: make(chan struct{})}
+	cm.inflight[key] = call
+	cm.inflightMu.Unlock()
+
+	entry, err := cm.fetchChain(host, port, dialTarget)
+
+	cm.inflightMu.Lock()
+	call.entry, call.err = entry, err
+	delete(cm.inflight, key)
+	close(call.done)
+	cm.inflightMu.Unlock()
+	return entry, err
+}
+
+func (cm *CertManager) fetchChain(host, port, dialTarget string) (chainEntry, error) {
+	key := host + "|" + port + "|" + dialTarget
 	addr := net.JoinHostPort(host, port)
 	if dialTarget != "" {
 		addr = dialTarget
@@ -432,15 +470,17 @@ func (cm *CertManager) getChain(host, port, dialTarget string) (chainEntry, erro
 	return entry, nil
 }
 
-func (cm *CertManager) ChainInfo(host, port string) (subject, issuer string, n int) {
+func (cm *CertManager) ChainInfo(host, port, dialTarget string) (subject, issuer string, n int) {
 	host = normalizeHost(host)
 	if port == "" {
 		port = "443"
 	}
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
-	if e, ok := cm.chainCache[host+"|"+port+"|"]; ok && time.Now().Before(e.expires) {
-		return e.subject, e.issuer, len(e.der)
+	for _, key := range []string{host + "|" + port + "|" + dialTarget, host + "|" + port + "|"} {
+		if e, ok := cm.chainCache[key]; ok && time.Now().Before(e.expires) {
+			return e.subject, e.issuer, len(e.der)
+		}
 	}
 	return "", "", 0
 }

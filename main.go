@@ -59,10 +59,21 @@ func main() {
 	flag.StringVar(&cfg.ExcludeRules, "exclude-rules", "", "newline/semicolon separated flow exclude rules (highest priority)")
 	flag.DurationVar(&cfg.UpstreamTimeout, "upstream-timeout", 10*time.Second, "upstream TLS/connect timeout")
 	showVersion := flag.Bool("version", false, "print version")
+	dumpNft := flag.Bool("dump-nft", false, "print generated nftables rules and exit without applying them")
 	flag.Parse()
 
 	if *showVersion {
 		fmt.Println("mitmcap", version)
+		return
+	}
+	if *dumpNft {
+		p := NewProxy(cfg, NewFlowStore(cfg.MaxFlows), nil)
+		rules, _, _, err := p.buildNftRules()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "nft rules:", err)
+			os.Exit(1)
+		}
+		fmt.Print(rules)
 		return
 	}
 	if cfg.Mode != "boringfail" && cfg.Mode != "ca" && cfg.Mode != "tunnel" {

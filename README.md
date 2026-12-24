@@ -223,6 +223,7 @@ uci commit mitmcap
 
 - nat prerouting 优先级 `-199`（早于 OpenClash 的 mangle `-150`）；
 - 只匹配 `iifname br-lan`、`client_filter` 白名单客户端，排除私网/本机地址和 `bypass_cidrs`；
+- 自动防自环：`lan4` / `lan6` 排除集会在静态私网保留段与 LAN 网段之外，**自动枚举并合并本机所有网卡上的 IPv4/IPv6 地址**（含 LAN IPv4/IPv6、WAN 公网 IP、回环地址等），并自动去除被更大网段包含的子项避免 `nft` interval 重叠报错；因此客户端访问路由器自身任意地址（含公网 WAN IP）永远不会被重定向进 mitmcap；mitmcap 本机发出的连接走内核 `output` 链，不经过 `prerouting`，天然不会被自身规则回抓；
 - TCP 80 → 18080，TCP 443 → 18083；
 - 可选 quic 链（优先级 `-240`）拒绝 UDP/443；
 - `/etc/init.d/mitmcap stop` 和进程退出都会删除 `inet mitmcap` 表；

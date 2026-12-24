@@ -153,7 +153,7 @@ config mitmcap 'config'
 请先按文末“构建与安装”自行编译生成 `.ipk`，再把两个安装包上传到路由器执行安装：
 
 ```sh
-opkg install mitmcap_1.0.0-1_aarch64_generic.ipk luci-app-mitmcap_1.0.0-1_all.ipk
+opkg install mitmcap_1.1.0-1_aarch64_generic.ipk luci-app-mitmcap_1.1.0-1_all.ipk
 ```
 
 ### 启动 UI / 显式代理（不影响网络）
@@ -267,12 +267,12 @@ uci commit mitmcap
 cd /path/to/mitmcap
 python3 scripts/build_ipk.py
 # 产物：
-# build/mitmcap_1.0.0-1_aarch64_generic.ipk
-# build/luci-app-mitmcap_1.0.0-1_all.ipk
+# build/mitmcap_1.1.0-1_aarch64_generic.ipk
+# build/luci-app-mitmcap_1.1.0-1_all.ipk
 ```
 
 ```sh
-opkg install mitmcap_1.0.0-1_aarch64_generic.ipk luci-app-mitmcap_1.0.0-1_all.ipk
+opkg install mitmcap_1.1.0-1_aarch64_generic.ipk luci-app-mitmcap_1.1.0-1_all.ipk
 ```
 
 编译产物位于 `build/`（已在 `.gitignore` 中忽略，不进入 git 仓库）。

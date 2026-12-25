@@ -43,6 +43,7 @@ type Flow struct {
 	CertIssuer    string `json:"cert_issuer,omitempty"`
 	ChainLen      int    `json:"chain_len,omitempty"`
 	MalformedLeaf bool   `json:"malformed_leaf,omitempty"`
+	Injected      bool   `json:"injected,omitempty"`
 	Error         string `json:"error,omitempty"`
 }
 
@@ -61,16 +62,18 @@ type FlowSummary struct {
 	Done          bool   `json:"done"`
 	TLSMode       string `json:"tls_mode,omitempty"`
 	MalformedLeaf bool   `json:"malformed_leaf,omitempty"`
+	Injected      bool   `json:"injected,omitempty"`
 	Error         string `json:"error,omitempty"`
 }
 
 type FlowStore struct {
-	mu     sync.RWMutex
-	flows  []*Flow
-	byID   map[int64]*Flow
-	max    int
-	nextID int64
-	paused bool
+	mu       sync.RWMutex
+	flows    []*Flow
+	byID     map[int64]*Flow
+	max      int
+	nextID   int64
+	paused   bool
+	filtered int64
 }
 
 func NewFlowStore(max int) *FlowStore {
@@ -126,7 +129,7 @@ func (s *FlowStore) List() []FlowSummary {
 			ID: f.ID, Time: f.Time, ClientIP: f.ClientIP, Method: f.Method,
 			Scheme: f.Scheme, Host: f.Host, Path: f.Path, Proto: f.Proto,
 			Status: f.Status, Size: f.Size, Duration: f.Duration, Done: f.Done,
-			TLSMode: f.TLSMode, MalformedLeaf: f.MalformedLeaf, Error: f.Error,
+			TLSMode: f.TLSMode, MalformedLeaf: f.MalformedLeaf, Injected: f.Injected, Error: f.Error,
 		})
 	}
 	return out
@@ -159,6 +162,18 @@ func (s *FlowStore) Paused() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.paused
+}
+
+func (s *FlowStore) IncFiltered() {
+	s.mu.Lock()
+	s.filtered++
+	s.mu.Unlock()
+}
+
+func (s *FlowStore) FilteredCount() int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.filtered
 }
 
 func (s *FlowStore) Count() int {

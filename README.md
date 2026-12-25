@@ -83,7 +83,7 @@ PR 在 mitmproxy 中新增 `--boringfail` 选项；本包用 Go 独立实现了�
 
 界面示意见文首截图。
 
-- **顶部**：品牌区、`抓包 / 设置` 标签、`停止抓包`、`清空`、`新窗口打开`。
+- **顶部**：品牌区、`抓包 / 设置` 标签、`停止抓包`、`清空`、`新窗口打开`；顶栏下方为版权与使用声明条：`网络安全教育 · 仅限授权的安全测试与教学实验 · 禁止任何未授权或非法用途` 以及 `© @Mrxn · GitHub 仓库 ↗` 版权链接（链接到项目仓库）。
 - **状态条**：运行状态、模式、LAN 接口、客户端筛选、设备数、记录数、内存、QUIC 策略、透明代理开关状态。
 - **抓包页**：
   - 左侧 flow 列表：Path、Method、Status、Size、Time；点击一行查看详情；
@@ -91,18 +91,17 @@ PR 在 mitmproxy 中新增 `--boringfail` 选项；本包用 Go 独立实现了�
   - Response/Request 显示 Header 表格和正文（JSON 自动格式化）；
   - Connection 显示 Client IP、Protocol、SNI、TLS 模式、`malformed leaf`、证书 Subject/Issuer、链长度；
   - 底部状态栏：透明代理地址、显式代理端口、模式、客户端/flow 数、API 端口、版本。
-- **设置页**：
-  - 拦截范围（防误伤）：启用透明代理、`client_filter`、`include_domains`、`bypass_domains`、`bypass_cidrs`；
-  - 拦截模式：`boringfail` / `ca` / `tunnel`；
-  - QUIC / HTTP/3：`block_quic` 开关；
-  - 本地 CA 下载；
-  - 当前状态与原理摘要（CVE-2026-114015）。
+- **设置页**（支持 `http://<路由器IP>:18081/#settings` 直达）：
+  - 上方左右并排：「拦截范围（防误伤）」（透明开关、`client_filter`、`include_domains`、`bypass_domains`、`bypass_cidrs`、`record_mode`/`include_rules`/`exclude_rules`）与「当前状态」（实时运行状态、模式、nft、连接/过滤/透传计数、端口、内存与版本）；
+  - 下方三列紧凑卡片：「拦截模式」（`boringfail` / `ca` / `tunnel`）、「QUIC / HTTP/3」（`block_quic` 开关）、「本地 CA」（下载）；
+  - JS 注入卡片（MITM 实验室模拟）：开关、`inject_rules` 范围规则、脚本编辑框、「填入示例脚本」/「清空代码」；
+  - 底部：保存设置按钮与原理摘要（CVE-2026-114015）。
 - **LuCI 入口**：服务 → MITM 抓包（内嵌 iframe）。如果 LuCI 使用 HTTPS，浏览器会阻止加载 HTTP 面板，请直接访问 `http://<路由器IP>:18081/`。
 - 修改设置后需点击“保存设置”；设置会写入 `/etc/config/mitmcap`，其中 `transparent` 会立即安装/删除 nftables 表。
 
 ## 参数与 UI 位置
 
-UI 的“设置”页目前支持 `mode`、`transparent`、`block_quic`、`client_filter`、`include_domains`、`bypass_domains`、`bypass_cidrs`；端口、接口、`enabled` 等仍通过 UCI / 启动项 / 命令行配置。
+UI 的“设置”页目前支持 `mode`、`transparent`、`block_quic`、`client_filter`、`include_domains`、`bypass_domains`、`bypass_cidrs`、`record_mode`、`include_rules`、`exclude_rules`、`inject_js_enabled`、`inject_rules`、`inject_js`（保存为 `/etc/mitmcap/inject.js`）；端口、接口、`max_mitm_conns`、`enabled` 等仍通过 UCI / 启动项 / 命令行配置。
 
 | 参数（UCI） | 默认值 | UI 位置 | 说明 |
 |---|---|---|---|
@@ -121,6 +120,13 @@ UI 的“设置”页目前支持 `mode`、`transparent`、`block_quic`、`clien
 | `api_port` | `18081` | 不在面板内（UCI） | JSON API + Web UI 端口 |
 | `lan_iface` | `br-lan` | 不在面板内（UCI） | 透明重定向使用的 LAN 接口 |
 | `max_flows` | `500` | 不在面板内（UCI） | 内存中保留的最大 flow 数 |
+| `record_mode` | `smart` | 设置 → 拦截范围 → 记录过滤模式 | 只过滤**内存记录**，流量转发完全不受影响：`smart`（过滤常见静态后缀、预取、`OPTIONS`/`HEAD`，推荐长期静默）、`rules`（只记录命中 `include_rules` 的请求）、`all`（全部记录） |
+| `include_rules` | 空 | 设置 → 拦截范围 → 包含规则 | 分号或换行分隔，可带 HTTP 方法前缀（如 `POST api.example.com/v1/*`、`example.com/app.js`）；`smart` 下命中强制记录，`rules` 下为唯一记录条件 |
+| `exclude_rules` | 空 | 设置 → 拦截范围 → 排除规则 | 分号或换行分隔，优先级高于 `include_rules` 和 `record_mode` |
+| `max_mitm_conns` | `128` | 不在面板内（UCI） | 同时终结 TLS 的 MITM 连接数上限（`max-mitm-conns`）。超出额度的透明 HTTPS 连接**直接原样隧道透传**，绝不因限流断网 |
+| `inject_js_enabled` | `0` | 设置 → JS 注入 → 启用页面 JS 注入 | 是否向解密后的 HTML 响应注入 `inject.js`；仅对 `text/html` / `application/xhtml+xml` 的 2xx 响应生效 |
+| `inject_rules` | 空 | 设置 → JS 注入 → 注入范围规则 | 分号或换行分隔，语法同 `include_rules`（可带方法，如 `GET example.com/*`）；留空=所有 HTML 页面 |
+| `inject.js`（文件） | 无 | 设置 → JS 注入 → 代码框 | 注入脚本内容保存在 `/etc/mitmcap/inject.js`（面板保存时原子写入，最大 64 KB）；也可用命令行 `--inject-js` 内联覆盖 |
 
 ### 配置文件
 
@@ -142,6 +148,12 @@ config mitmcap 'config'
 	option include_domains ''       # 仅 MITM 这些域名；空=除 bypass 外全部
 	option bypass_domains ''        # 永远隧道转发
 	option bypass_cidrs ''          # nftables 层按目标 IP/CIDR 绕过
+	option record_mode 'smart'      # 内存记录过滤：smart | rules | all
+	option include_rules ''         # 分号/换行分隔
+	option exclude_rules ''         # 分号/换行分隔，优先级最高
+	option max_mitm_conns '128'     # 并发 MITM 连接上限，超出自动隧道透传
+	option inject_js_enabled '0'    # 1 = 向解密后的 HTML 注入 /etc/mitmcap/inject.js
+	option inject_rules ''          # 注入范围规则；空=所有 HTML 页面
 ```
 
 ## 安全默认值与防误伤
@@ -159,9 +171,23 @@ config mitmcap 'config'
 
 ### 安装
 
-请先按文末“构建与安装”自行编译生成 `.ipk`，再把两个安装包上传到路由器执行安装：
+可以直接从 [GitHub Releases](https://github.com/Mr-xn/mitmcap-CVE-2026-114015/releases) 下载预编译的 `.ipk`（由 GitHub Actions 手动触发自动打包），也可以按文末“构建与安装”自行编译。选择与你路由器匹配的架构包（在路由器上执行 `opkg print-architecture` 查看，注意 arm64 在不同 target 下的架构字符串不同）：
+
+| 包文件后缀 | 适用架构 / 常见设备 |
+|---|---|
+| `mitmcap_<版本>_aarch64_generic.ipk` | `aarch64_generic`：NanoPi R4S / R4SE、Rockchip RK3399/RK3568 等多数 arm64 |
+| `mitmcap_<版本>_aarch64_cortex-a53.ipk` | `aarch64_cortex-a53`：联发科 Filogic 820/830/860（MT7981 / MT7986） |
+| `mitmcap_<版本>_aarch64_cortex-a72.ipk` | `aarch64_cortex-a72`：树莓派 4B / CM4（bcm2711） |
+| `mitmcap_<版本>_x86_64.ipk` | `x86_64`：x86 工控软路由（N100 / J4125 等） |
+| `mitmcap_<版本>_arm_cortex-a7_neon-vfpv4.ipk` | `arm_cortex-a7_neon-vfpv4`：32 位 ARMv7 硬浮点设备 |
+| `mitmcap_<版本>_mipsel_24kc.ipk` | `mipsel_24kc`：小端 MIPS 24kc（MT7621 等） |
+| `mitmcap_<版本>_mips_24kc.ipk` | `mips_24kc`：大端 MIPS 24kc |
+| `luci-app-mitmcap_<版本>_all.ipk` | 通用 LuCI 入口包（所有架构通用） |
+
+下载对应架构的 `mitmcap_*.ipk` 与通用的 `luci-app-mitmcap_*_all.ipk` 上传到路由器后安装：
 
 ```sh
+opkg print-architecture
 opkg install mitmcap_1.1.0-1_aarch64_generic.ipk luci-app-mitmcap_1.1.0-1_all.ipk
 ```
 
@@ -234,9 +260,34 @@ uci commit mitmcap
 
 - nat prerouting 优先级 `-199`（早于 OpenClash 的 mangle `-150`）；
 - 只匹配 `iifname br-lan`、`client_filter` 白名单客户端，排除私网/本机地址和 `bypass_cidrs`；
+- 自动防自环：`lan4` / `lan6` 排除集会在静态私网保留段与 LAN 网段之外，**自动枚举并合并本机所有网卡上的 IPv4/IPv6 地址**（含 LAN IPv4/IPv6、WAN 公网 IP、回环地址等），并自动去除被更大网段包含的子项避免 `nft` interval 重叠报错；因此客户端访问路由器自身任意地址（含公网 WAN IP）永远不会被重定向进 mitmcap；mitmcap 本机发出的连接走内核 `output` 链，不经过 `prerouting`，天然不会被自身规则回抓；
 - TCP 80 → 18080，TCP 443 → 18083；
 - 可选 quic 链（优先级 `-240`）拒绝 UDP/443；
-- `/etc/init.d/mitmcap stop` 和进程退出都会删除 `inet mitmcap` 表。
+- `/etc/init.d/mitmcap stop` 和进程退出都会删除 `inet mitmcap` 表；
+- 二进制启动时会先清理残留的 `inet mitmcap` 表，并且**只有在 4 个监听器（API/HTTP/HTTPS/显式）全部绑定成功后**才安装 nft 表；监听端口被占用或启动失败时自动清理退出，不会留下半装好的重定向；
+- `init` 启动前会预检二进制能否运行和 `nft` 是否存在；`procd` 配置了 `respawn 3600 5 5` 防止故障进程无限重启；
+- `.ipk` 内声明了 `./conffiles`（`/etc/config/mitmcap`），执行 `opkg install --force-reinstall` 或版本升级不会覆盖现有 UCI 配置。
+
+## 长期静默监听设计
+
+- **纯内存、零抓包落盘**：flow 只存内存环形队列（默认 500 条），不写 `requests.jsonl` / pcap，不磨损路由器闪存，也不在内网设备上残留解密后的 Cookie/Token 文件；
+- **记录过滤不占队列**：`record_mode=smart` 自动滤掉 JS/CSS/图片/字体等静态资源与噪声请求，避免几百个静态请求瞬间把环形缓冲里的 API 请求挤掉；状态条和“设置 → 当前状态”显示被过滤计数；
+- **过载与协议异常 fail-open**：带 ECH（Encrypted ClientHello）扩展的连接直接按原始 TCP 隧道透传（避免外层 SNI 与真实域名不一致造成误伤）；支持跨多个 TLS record 拼接 ClientHello；超出 `max_mitm_conns` 的连接直接隧道转发；非 TLS 443 流量自动透传；
+- **按原目的 IP 取链**：透明 HTTPS 抓真实证书链时优先用 `SO_ORIGINAL_DST` 的目标 IP 连接（SNI 仍用域名），避免 CDN 场景下到不同边缘节点拿到不一致的链，也不额外触发本机 DNS 查询；
+- **缓存与日志有硬顶**：证书/真实链缓存上限 1024 条并每分钟清扫过期项；上游 HTTP Transport 按 `http`/`https` 共享复用连接池；TLS 握手失败、上游拨号失败等重复日志按类型每分钟最多打印 1 条，`http.Server` 错误日志同样限流，不会把路由器 `logread` 刷爆；
+- **可观测健康状态**：`GET /api/status` 额外返回 `nft_present`、`mitm_active_conns` / `max_mitm_conns`、`tls_term_total`、`tunnel_conns`、`ech_bypass`、`overload_bypass`、`filtered_total`、`tunnel_dial_fail` 等运行计数，用于快速区分“未开 nft / SNI 透传 / ECH 透传 / 记录被过滤”。
+
+## JS 注入（MITM 实验室模拟）
+
+用于在自有/授权的实验室环境演示“中间人篡改 HTTPS 页面”：客户端通过代理访问站点时，代理在解密后的 HTML 中插入一段自定义 JavaScript。
+
+- **配置位置**：设置页「JS 注入（MITM 实验室模拟）」→ 勾选启用 → 可填 `inject_rules` 限定范围（如 `example.com/*`）→ 在代码框粘贴脚本（或点「填入示例脚本」）→ 保存设置。
+- **默认示例脚本**：点击「填入示例脚本」会在被注入页面底部生成红色固定横幅，显示 `⚠ MITM 实验室：此页面已被中间人代理注入 JavaScript · © @Mrxn · GitHub 项目仓库`，其中 `@Mrxn` 超链接到本项目的 GitHub 仓库（`https://github.com/Mr-xn/mitmcap-CVE-2026-114015`）；面板顶栏下方同样常驻版权与网络安全教育/禁止非法用途声明条。
+- **持久化**：脚本保存到 `/etc/mitmcap/inject.js`（权限 0600），UCI 只记录 `inject_js_enabled` 与 `inject_rules`；命令行对应 `--inject-js-enabled`、`--inject-rules`、`--inject-js-file`（默认 `<ca-dir>/inject.js`）、`--inject-js`（内联覆盖）。
+- **注入规则**：只处理 `text/html` / `application/xhtml+xml` 的 2xx 响应（跳过 `HEAD`、静态资源后缀、非 HTML）；脚本以 `<script data-mitmcap-inject="1">…</script>` 插入到最后一个 `</body>` 前，找不到则插入到 `</html>` 前或追加到末尾；脚本里的 `</script` 会自动转义为 `<\/script`。
+- **兼容处理**：对候选请求代理会去掉客户端 `Accept-Encoding`，由 Go Transport 自动请求 gzip 并解压后再改写；同时移除 `Content-Encoding`、`Content-Security-Policy`、`ETag` 并重写 `Content-Length`，避免浏览器因 CSP/长度不一致拒绝执行。响应体超过 4 MB 时跳过注入并原样转发。
+- **可观测**：`/api/status` 增加 `inject_js_enabled`、`inject_js`、`inject_rules`、`inject_total`；状态条/当前状态显示已注入次数，被注入的 flow 在详情中带 `JS injected` 标记（`injected: true`）。
+- **安全边界**：该功能会主动修改页面内容，仅用于你拥有或已获明确授权的测试设备与站点；不要在共享/生产网络长期开启。关闭开关或清空代码后立即停止注入。
 
 ## 已在路由器上的验证结果
 
@@ -252,13 +303,20 @@ uci commit mitmcap
 - 透明模式在 UI/API 中可即时开关：开启生成 nft 表并捕获 flow，关闭立即删除表；
 - 路由器上通过 LuCI 启动项停止服务后 nft 表被删除，网络恢复。
 
+1.1.0 静默增强补充验证：
+
+- `--force-reinstall` 安装 `.ipk` 前后 `/etc/config/mitmcap` 的 MD5 完全一致（`conffiles` 生效）；
+- `record_mode=smart` 下 `example.com/app.js` 与 `OPTIONS /api/health` 照常转发源站（返回源站状态码）但 `filtered_total` +2、不占用 flow 槽位；`GET /api/health` 正常记录且 `HTTP/2.0`、`malformed_leaf=true`；
+- 用相同端口启动第二个 `transparent=1` 实例模拟端口冲突：进程立即报错退出（rc=1）且**未安装 nft 表**，正在运行的实例与网络不受影响。
+
 ## 构建与安装
 
 ```sh
 cd /path/to/mitmcap
-python3 scripts/build_ipk.py
-# 产物：
+python3 scripts/build_ipk.py --all   # 构建全部 7 个架构包 + LuCI 包（不加 --all 默认仅 aarch64_generic）
+# 产物示例：
 # build/mitmcap_1.1.0-1_aarch64_generic.ipk
+# build/mitmcap_1.1.0-1_x86_64.ipk ...
 # build/luci-app-mitmcap_1.1.0-1_all.ipk
 ```
 
@@ -268,6 +326,15 @@ opkg install mitmcap_1.1.0-1_aarch64_generic.ipk luci-app-mitmcap_1.1.0-1_all.ip
 
 编译产物位于 `build/`（已在 `.gitignore` 中忽略，不进入 git 仓库）。
 
+### GitHub Actions 手动构建并更新 Release
+
+仓库内置 `.github/workflows/build-release.yml`：
+
+1. 在 GitHub 仓库页面进入 **Actions → Build OpenWrt packages & Release → Run workflow**；
+2. `tag_name` 可留空：留空时会自动读取仓库最新的 `v*` tag 并把修订号 +1（例如当前最新 `v1.1.0` → 自动发布 `v1.1.1`）；也可以手填指定版本（如 `v1.2.0`）。确认 `upload_release` 勾选；
+3. 工作流会自动：校验版本格式 → 将 tag 中的版本号同步写入 `main.go` 与 `scripts/build_ipk.py` → `go vet` + `go test` → 交叉编译全部 7 个架构 `.ipk` 与 `luci-app-mitmcap` → 生成 `sha256sums.txt` 与全量 zip 包 → 在对应 Release（不存在则创建）上传/覆盖同名附件；
+4. 推送 `v*` 格式的 tag（如 `git tag v1.1.1 && git push origin v1.1.1`）也会自动触发同样的构建和 Release 上传。
+
 项目结构：
 
 ```text
@@ -276,6 +343,8 @@ mitmcap/
 ├── proxy.go             # 透明/显式代理、HTTP 转发
 ├── certs.go             # CA、畸形叶证书、上游链缓存
 ├── filters.go           # include/bypass 域名匹配
+├── inject.go            # HTML 响应 JS 注入（实验室模拟）
+├── inject_test.go       # JS 注入单测
 ├── sni.go               # ClientHello/SNI 预读、隧道透传
 ├── nft.go               # nftables 规则生成
 ├── flows.go             # flow 环形缓冲
@@ -291,6 +360,7 @@ mitmcap/
 
 - 只实现 HTTP/1.1 与 HTTP/2；WebSocket/HTTP3 未做专门处理；
 - `boringfail` 依赖目标站真实证书链，链获取失败时会回退到本地 CA；
+- JS 注入只改写 2xx 的 HTML 响应（≤4 MB）；上游强制返回 `br`/`zstd` 等非 gzip 压缩时自动跳过并记录限流日志；
 - 旧内核/旧客户端兼容性取决于目标 Apple 客户端是否受 CVE-2026-114015 影响；
 - 本包用于授权的自有网络测试，不要用于未经授权的流量拦截。
 

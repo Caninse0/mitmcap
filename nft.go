@@ -16,6 +16,59 @@ func portFromListen(addr string) string {
 	return p
 }
 
+// localInterfaceIPs returns all non-link-local IPv4 and IPv6 addresses assigned
+// to this machine's interfaces (LAN, WAN, loopback, docker/veth bridges, etc.).
+func localInterfaceIPs() (v4, v6 []string) {
+	ifaces, err := net.Interfaces()
+	if err == nil {
+		for _, ifc := range ifaces {
+			addrs, err := ifc.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, a := range addrs {
+				ipnet, ok := a.(*net.IPNet)
+				if !ok || ipnet.IP == nil {
+					continue
+				}
+				ip := ipnet.IP
+				if v4ip := ip.To4(); v4ip != nil {
+					v4 = append(v4, v4ip.String()+"/32")
+				} else if ip.To16() != nil && !ip.IsLinkLocalUnicast() && !ip.IsLinkLocalMulticast() {
+					v6 = append(v6, ip.String()+"/128")
+				}
+			}
+		}
+		return uniqueStrings(v4), uniqueStrings(v6)
+	}
+
+	// Fallback for minimal busybox environments: parse `ip -o addr`.
+	for _, fam := range []string{"-4", "-6"} {
+		out, err := exec.Command("ip", "-o", fam, "addr", "show", "scope", "global").Output()
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(out), "\n") {
+			f := strings.Fields(line)
+			for i, tok := range f {
+				if tok == "inet" || tok == "inet6" {
+					if i+1 < len(f) {
+						parts := strings.Split(f[i+1], "/")
+						if len(parts) == 2 {
+							if fam == "-4" {
+								v4 = append(v4, parts[0]+"/32")
+							} else {
+								v6 = append(v6, parts[0]+"/128")
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return uniqueStrings(v4), uniqueStrings(v6)
+}
+
 func detectLanCIDRs(iface string) (v4 []string, v6 []string) {
 	out, err := exec.Command("ip", "-4", "route", "show", "dev", iface, "proto", "kernel").Output()
 	if err == nil {
@@ -39,6 +92,55 @@ func detectLanCIDRs(iface string) (v4 []string, v6 []string) {
 		}
 	}
 	return
+}
+
+// mergeNonOverlappingCIDRs keeps minimal non-overlapping CIDRs for nft interval
+// sets: any entry already covered by a wider kept prefix is skipped.
+func mergeNonOverlappingCIDRs(cidrs []string) []string {
+	type item struct {
+		raw   string
+		ipnet *net.IPNet
+		ones  int
+	}
+	var items []item
+	for _, c := range cidrs {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		_, ipnet, err := net.ParseCIDR(c)
+		if err != nil {
+			continue
+		}
+		ones, _ := ipnet.Mask.Size()
+		items = append(items, item{raw: c, ipnet: ipnet, ones: ones})
+	}
+	// Sort wider prefixes (smaller ones) first.
+	for i := 0; i < len(items); i++ {
+		for j := i + 1; j < len(items); j++ {
+			if items[j].ones < items[i].ones {
+				items[i], items[j] = items[j], items[i]
+			}
+		}
+	}
+	var kept []item
+	for _, it := range items {
+		contained := false
+		for _, k := range kept {
+			if k.ipnet.Contains(it.ipnet.IP) && k.ones <= it.ones {
+				contained = true
+				break
+			}
+		}
+		if !contained {
+			kept = append(kept, it)
+		}
+	}
+	out := make([]string, 0, len(kept))
+	for _, k := range kept {
+		out = append(out, k.raw)
+	}
+	return out
 }
 
 func uniqueStrings(in []string) []string {
@@ -89,39 +191,47 @@ func parseClientFilter(raw string) (v4, v6 []string, err error) {
 	return uniqueStrings(v4), uniqueStrings(v6), nil
 }
 
+// buildLocalBypassCIDRs returns destinations that must never be redirected:
+// private/reserved ranges, LAN interface routes, and ALL IPs assigned to local
+// interfaces (including the router's public WAN IPv4/IPv6).
+func (p *Proxy) buildLocalBypassCIDRs() (lan4, lan6 []string) {
+	_, detected6 := detectLanCIDRs(p.cfg.LANIface)
+	self4, self6 := localInterfaceIPs()
+	lan4 = mergeNonOverlappingCIDRs(append([]string{
+		"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+		"169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
+	}, self4...))
+	lan6 = mergeNonOverlappingCIDRs(append([]string{
+		"::/128", "::1/128", "fe80::/10", "fc00::/7", "ff00::/8",
+	}, append(detected6, self6...)...))
+	return lan4, lan6
+}
+
 func (p *Proxy) applyNft() error {
 	if !p.getTransparent() {
 		return nil
 	}
-	_, detected6 := detectLanCIDRs(p.cfg.LANIface)
-	lan4 := []string{
-		"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
-		"169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
+	rules, clients4, clients6, err := p.buildNftRules()
+	if err != nil {
+		return err
 	}
-	var extra6 []string
-	for _, pfx := range detected6 {
-		// Already covered by fc00::/7 or fe80::/10.
-		if strings.HasPrefix(pfx, "fc") || strings.HasPrefix(pfx, "fd") || strings.HasPrefix(pfx, "fe") {
-			continue
-		}
-		extra6 = append(extra6, pfx)
-	}
-	lan6 := uniqueStrings(append([]string{
-		"::/128", "::1/128", "fe80::/10", "fc00::/7", "ff00::/8",
-	}, extra6...))
+	return p.applyNftText(rules, clients4, clients6)
+}
 
+func (p *Proxy) buildNftRules() (string, []string, []string, error) {
+	lan4, lan6 := p.buildLocalBypassCIDRs()
 	clientFilter, _, _, bypassCIDRs := p.getFilters()
 	clients4, clients6, err := parseClientFilter(clientFilter)
 	if err != nil {
-		return fmt.Errorf("client-filter: %w", err)
+		return "", nil, nil, fmt.Errorf("client-filter: %w", err)
 	}
 	filtered := strings.TrimSpace(clientFilter) != ""
 	if filtered && len(clients4) == 0 && len(clients6) == 0 {
-		return fmt.Errorf("client-filter is set but contains no valid address")
+		return "", nil, nil, fmt.Errorf("client-filter is set but contains no valid address")
 	}
 	bypass4, bypass6, err := parseClientFilter(bypassCIDRs)
 	if err != nil {
-		return fmt.Errorf("bypass-cidrs: %w", err)
+		return "", nil, nil, fmt.Errorf("bypass-cidrs: %w", err)
 	}
 
 	var b strings.Builder
@@ -192,15 +302,26 @@ func (p *Proxy) applyNft() error {
 	}
 	b.WriteString("}\n")
 
-	// Delete any stale table first; absence is not an error.
-	_ = exec.Command("nft", "delete", "table", "inet", "mitmcap").Run()
+	return b.String(), clients4, clients6, nil
+}
+
+func (p *Proxy) applyNftText(rules string, clients4, clients6 []string) error {
+	// Delete any stale table first (ignore only "not found" errors), then apply atomically.
+	if out, err := exec.Command("nft", "delete", "table", "inet", "mitmcap").CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if !strings.Contains(msg, "No such file") {
+			return fmt.Errorf("nft delete stale table: %v: %s", err, msg)
+		}
+	}
 	cmd := exec.Command("nft", "-f", "-")
-	cmd.Stdin = strings.NewReader(b.String())
+	cmd.Stdin = strings.NewReader(rules)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
+		p.setNftInstalled(false)
 		return fmt.Errorf("nft -f failed: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-	log.Printf("nftables rules applied (lan4=%v lan6=%v clients4=%v clients6=%v block_quic=%v)", lan4, lan6, clients4, clients6, p.getBlockQuic())
+	p.setNftInstalled(true)
+	log.Printf("nftables rules applied (clients4=%v clients6=%v block_quic=%v)", clients4, clients6, p.getBlockQuic())
 	return nil
 }
 
@@ -208,9 +329,10 @@ func (p *Proxy) removeNft() {
 	if out, err := exec.Command("nft", "delete", "table", "inet", "mitmcap").CombinedOutput(); err != nil {
 		msg := strings.TrimSpace(string(out))
 		if !strings.Contains(msg, "No such file") {
-			log.Printf("nft cleanup: %v: %s", err, msg)
+			logRate("nft-cleanup", "nft cleanup: %v: %s", err, msg)
 		}
 	}
+	p.setNftInstalled(false)
 }
 
 func (p *Proxy) reapplyNft() error {

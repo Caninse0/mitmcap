@@ -35,7 +35,7 @@ func TestEmudhraLeafHandshakeChain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cert manager: %v", err)
 	}
-	cert, err := cm.GetCertificate("example.com", "443", "emudhra", false)
+	cert, err := cm.GetCertificate("example.com", "443", "emudhra", "", false)
 	if err != nil {
 		t.Fatalf("get certificate: %v", err)
 	}
@@ -50,7 +50,7 @@ func TestEmudhraLeafHandshakeChain(t *testing.T) {
 		t.Fatalf("leaf is not signed by the eMudhra intermediate: %v", err)
 	}
 	// aaa ordering must move the AAA cross-sign to position 1.
-	old, err := cm.GetCertificate("example.com", "443", "emudhra", true)
+	old, err := cm.GetCertificate("example.com", "443", "emudhra", "", true)
 	if err != nil {
 		t.Fatalf("get certificate (old): %v", err)
 	}

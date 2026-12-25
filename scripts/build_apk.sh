@@ -17,7 +17,7 @@
 #   uid/gid; the embedded post-install scripts chown everything back to
 #   root:root on the device.
 # - Packages are unsigned: install with
-#     apk add --allow-untrusted ./mitmcap-1.1.0-r1.apk ./luci-app-mitmcap-1.1.0-r1.apk
+#     apk add --allow-untrusted ./mitmcap-1.1.1-r1.apk ./luci-app-mitmcap-1.1.1-r1.apk
 
 set -e
 
@@ -26,7 +26,7 @@ BUILD="$ROOT/build"
 APK_BIN="${APK_BIN:-$ROOT/../tools/apk-tools/sbin/apk.static}"
 GOARCH=arm64
 ARCH=aarch64_generic
-VERSION=1.1.0-r1
+VERSION=1.1.1-r1
 PKG=mitmcap
 LUCI=luci-app-mitmcap
 

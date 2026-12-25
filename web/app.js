@@ -197,6 +197,11 @@ function renderStatus() {
     el('span', {}, '筛选 ', el('b', { text: st.client_filter || '全部' })),
     el('span', {}, '设备 ', el('b', { text: String(st.clients) })),
     el('span', {}, '记录 ', el('b', { text: `${st.flows} / ${st.max_flows}` })),
+    el('span', { title: '被 record_mode 过滤而未入库的请求数' }, '已滤 ', el('b', { text: String(st.filtered_total || 0) })),
+    el('span', { title: '当前正在终结 TLS 的 MITM 连接数 / 上限' }, 'MITM ', el('b', { text: `${st.mitm_active_conns || 0}/${st.max_mitm_conns || 0}` })),
+    st.inject_js_enabled
+      ? el('span', { title: '已被注入 JS 的 HTML 响应数' }, '注入 ', el('b', { text: String(st.inject_total || 0) }))
+      : null,
     el('span', {}, '内存 ', el('b', { text: `${st.memory_mb} MB` })),
     el('span', {}, 'QUIC ', el('b', { text: st.block_quic ? '阻断' : '放行' })),
     el('span', {}, '透明 ', el('b', { text: st.transparent ? '开' : '关' })),
@@ -346,6 +351,7 @@ function renderDetail() {
       el('span', {}, 'Proto: ', el('b', { text: d.proto || '—' })),
       el('span', {}, 'TLS: ', el('b', { text: d.tls_mode || '—' })),
       d.malformed_leaf ? el('span', { class: 'badge badge-status client', text: 'malformed leaf' }) : null,
+      d.injected ? el('span', { class: 'badge badge-status server', text: 'JS injected' }) : null,
     ),
   );
 
@@ -377,6 +383,7 @@ function renderDetail() {
       ['SNI', d.sni],
       ['TLS mode', d.tls_mode],
       ['Malformed leaf', d.malformed_leaf ? 'yes' : 'no'],
+      ['JS injected', d.injected ? 'yes' : 'no'],
       ['Cert subject', d.cert_subject],
       ['Cert issuer', d.cert_issuer],
       ['Chain length', d.chain_len || '—'],
@@ -404,9 +411,16 @@ function renderDetail() {
   }
 }
 
-function populateSettings() {
+function isEditingSettings() {
+  const active = document.activeElement;
+  if (!active || state.tab !== 'settings') return false;
+  return !!(active.id && active.id.startsWith('cfg'));
+}
+
+function populateSettings(force) {
   const st = state.status;
   if (!st) return;
+  if (!force && isEditingSettings()) return;
   $('#cfgMode').value = st.mode;
   $('#cfgEmudhraOld').checked = !!st.emudhra_old;
   $('#cfgTransparent').checked = !!st.transparent;
@@ -415,25 +429,37 @@ function populateSettings() {
   $('#cfgIncludeDomains').value = st.include_domains || '';
   $('#cfgBypassDomains').value = st.bypass_domains || '';
   $('#cfgBypassCidrs').value = st.bypass_cidrs || '';
+  $('#cfgRecordMode').value = st.record_mode || 'smart';
+  $('#cfgIncludeRules').value = st.include_rules || '';
+  $('#cfgExcludeRules').value = st.exclude_rules || '';
+  $('#cfgInjectEnabled').checked = !!st.inject_js_enabled;
+  $('#cfgInjectRules').value = st.inject_rules || '';
+  $('#cfgInjectJs').value = st.inject_js || '';
   updateModeUI();
   refreshFieldValidation();
+  renderStatusCard(st);
+}
+
+function renderStatusCard(st) {
   const kv = $('#cfgStatus');
+  if (!kv) return;
   kv.replaceChildren();
   const rows = [
-    ['状态', st.paused ? '已暂停' : '抓包中'],
-    ['模式', st.mode],
-    ['透明代理', st.transparent ? '开启' : '关闭'],
-    ['客户端筛选', st.client_filter || '全部'],
+    ['运行状态', st.paused ? '已暂停记录' : '抓包中'],
+    ['拦截模式', st.mode],
+    ['透明代理 / nft 表', (st.transparent ? '开启' : '关闭') + ' / ' + (st.nft_present ? '已安装' : '未安装')],
+    ['客户端白名单', st.client_filter || '全部'],
     ['仅 MITM 域名', st.include_domains || '全部'],
-    ['绕过域名', st.bypass_domains || '无'],
-    ['绕过 CIDR', st.bypass_cidrs || '无'],
-    ['HTTP / HTTPS 端口', `${portOf(st.http_listen)} / ${portOf(st.https_listen)}`],
-    ['显式代理端口', portOf(st.explicit_listen)],
-    ['API 端口', portOf(st.api_listen)],
-    ['已连接设备', String(st.clients)],
-    ['记录数', `${st.flows} / ${st.max_flows}`],
-    ['内存', `${st.memory_mb} MB`],
-    ['运行时长', formatDuration(st.uptime_sec * 1000)],
+    ['绕过域名 / CIDR', (st.bypass_domains || '无') + ' / ' + (st.bypass_cidrs || '无')],
+    ['记录过滤模式', st.record_mode || 'smart'],
+    ['JS 注入', (st.inject_js_enabled ? '开启' : '关闭') + (st.inject_js_enabled ? `（已注入 ${st.inject_total || 0} 次）` : '') + (st.inject_rules ? ` · 规则 ${st.inject_rules}` : '')],
+    ['记录数', `${st.flows} / ${st.max_flows}（已滤 ${st.filtered_total || 0}）`],
+    ['MITM 连接 / 上限', `${st.mitm_active_conns || 0} / ${st.max_mitm_conns || 0}`],
+    ['累计解密 / 透传', `${st.tls_term_total || 0} / ${st.tunnel_conns || 0}`],
+    ['ECH 透传 / 过载透传', `${st.ech_bypass || 0} / ${st.overload_bypass || 0}`],
+    ['监听端口', `HTTP ${portOf(st.http_listen)} · HTTPS ${portOf(st.https_listen)} · 显式 ${portOf(st.explicit_listen)} · API ${portOf(st.api_listen)}`],
+    ['客户端数 / 内存', `${st.clients} / ${st.memory_mb} MB`],
+    ['运行时长 / 版本', `${formatDuration(st.uptime_sec * 1000)} · v${st.version || ''}`],
   ];
   for (const [k, v] of rows) {
     kv.append(el('div', { class: 'k', text: k }), el('div', { class: 'v', text: v }));
@@ -451,6 +477,15 @@ async function refresh() {
       state.detail = null;
     }
     renderStatus();
+    if (state.tab === 'settings') {
+      renderStatusCard(st);
+      if (!state.settingsInitialized) {
+        populateSettings(true);
+        state.settingsInitialized = true;
+      }
+    } else {
+      state.settingsInitialized = false;
+    }
     renderFlows();
     if (state.detail && state.selectedId && state.detail.id === state.selectedId) {
       const sum = state.flows.find((f) => f.id === state.selectedId);
@@ -467,15 +502,23 @@ async function refresh() {
 }
 
 function setup() {
+  const switchTab = (t) => {
+    state.tab = t;
+    document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === t));
+    $('#captureView').classList.toggle('active', t === 'capture');
+    $('#settingsView').classList.toggle('active', t === 'settings');
+    if (t === 'settings') populateSettings();
+  };
   document.querySelectorAll('.tab').forEach((btn) => {
     btn.addEventListener('click', () => {
       const t = btn.dataset.tab;
-      state.tab = t;
-      document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === t));
-      $('#captureView').classList.toggle('active', t === 'capture');
-      $('#settingsView').classList.toggle('active', t === 'settings');
-      if (t === 'settings') populateSettings();
+      switchTab(t);
+      if (history.replaceState) history.replaceState(null, '', t === 'settings' ? '#settings' : '#capture');
     });
+  });
+  if (location.hash === '#settings') switchTab('settings');
+  window.addEventListener('hashchange', () => {
+    switchTab(location.hash === '#settings' ? 'settings' : 'capture');
   });
   document.querySelectorAll('.detail-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -512,6 +555,30 @@ function setup() {
     $(sel).addEventListener('input', refreshFieldValidation);
   });
   $('#cfgMode').addEventListener('change', updateModeUI);
+  $('#btnInjectExample').addEventListener('click', () => {
+    $('#cfgInjectJs').value = [
+      "(function () {",
+      "  var repo = 'https://github.com/Mr-xn/mitmcap-CVE-2026-114015';",
+      "  var d = document.createElement('div');",
+      "  d.id = 'mitmcap-lab-banner';",
+      "  d.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:2147483647;padding:10px 16px;background:#dc2626;color:#fff;font:14px/1.5 -apple-system,sans-serif;text-align:center;box-shadow:0 -2px 12px rgba(0,0,0,.35)';",
+      "  d.appendChild(document.createTextNode('⚠ MITM 实验室：此页面已被中间人代理注入 JavaScript · © '));",
+      "  var a = document.createElement('a');",
+      "  a.href = repo;",
+      "  a.target = '_blank';",
+      "  a.rel = 'noopener noreferrer';",
+      "  a.textContent = '@Mrxn';",
+      "  a.title = 'GitHub 项目仓库';",
+      "  a.style.cssText = 'color:#fff;font-weight:700;text-decoration:underline';",
+      "  d.appendChild(a);",
+      "  d.appendChild(document.createTextNode(' · GitHub 项目仓库'));",
+      "  (document.body || document.documentElement).appendChild(d);",
+      "})();",
+    ].join('\n');
+  });
+  $('#btnInjectClear').addEventListener('click', () => {
+    $('#cfgInjectJs').value = '';
+  });
   $('#btnSaveCfg').addEventListener('click', async () => {
     if (refreshFieldValidation()) {
       toast('有输入不符合规则（见输入框右侧 ❗），未保存', true);
@@ -527,11 +594,17 @@ function setup() {
         include_domains: $('#cfgIncludeDomains').value.trim(),
         bypass_domains: $('#cfgBypassDomains').value.trim(),
         bypass_cidrs: $('#cfgBypassCidrs').value.trim(),
+        record_mode: $('#cfgRecordMode').value,
+        include_rules: $('#cfgIncludeRules').value.trim(),
+        exclude_rules: $('#cfgExcludeRules').value.trim(),
+        inject_js_enabled: $('#cfgInjectEnabled').checked,
+        inject_rules: $('#cfgInjectRules').value.trim(),
+        inject_js: $('#cfgInjectJs').value,
       };
       await api('/api/config', { method: 'POST', body });
       toast('设置已保存');
       await refresh();
-      populateSettings();
+      populateSettings(true);
     } catch (e) {
       toast('保存失败: ' + e.message, true);
     }
